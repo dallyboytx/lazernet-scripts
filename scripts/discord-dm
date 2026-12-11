@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# discord-dm — DM someone (Nick, Sabrina, Linda… from people.json) as lazernetbot.
+# Asks before sending; the bot mirrors it into their log thread. discord-dm --help for usage.
+# The logic lives in the bot (/opt/lazernet/discord/cli.py --dm).
+BOT=/opt/lazernet/discord
+exec "$BOT/venv/bin/python" "$BOT/cli.py" --dm "$@"

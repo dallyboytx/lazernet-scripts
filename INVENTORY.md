@@ -14,7 +14,7 @@ Status: **done** = a command or timer covers it · **partial** = some of it · *
 | 1 | "How's the conversion/encoding/sync going?", "did X finish?", "anything happen while I was out?" | ~15 | **done** | `lazernet-since [3d\|tuesday\|2026-12-08]` (12-11): reboots, failed jobs, media arrived/failed, healer findings, alerts DMed, waiting requests. Current state: `lazernet-snapshot`. |
 | 2 | "Track/add <title>", "did they come in?", "check if the downloads grabbed" | ~12 | **done** | `media-get`, `media-status` (12-11). |
 | 3 | "Clean up the failed ones", "look at the N import failures", "clear them" | ~8 | **partial** | media-healer fixes stuck imports on a timer; `media-healer-control.sh status/logs`. Missing: a safe **`media-failed`** that lists failed/blocked downloads by downloadId and offers remove+blocklist+re-search per item. (`arr-queue-cleanup.sh` is retired: it deleted the wrong rows.) |
-| 4 | "Message Nick to resend…", "send Nick a message" | 3 | **gap** | `discord-notify` only DMs Dallas. Need **`discord-dm <name> <text>`** using `people.json` names. |
+| 4 | "Message Nick to resend…", "send Nick a message" | 3 | **done** | `discord-dm <name> [text]` (12-11): people.json names, asks before sending, mirrored to their log thread. |
 | 5 | Import a folder of music I downloaded (Hold Steady live shows, b-sides) and name/date it | ~5 | **gap** | Done by hand every time. Need **`music-import <dir>`**: match to artist, tag live albums with dates, move into Records, rescan. |
 | 6 | Plex rescan / "read the Plex token" | 3 | **gap** | Need **`plex-scan [music|tv|movies]`** (reads the token itself). |
 | 7 | Search Soulseek for a specific album, outside the Lidarr queue | 3 | **gap** | Need **`slsk-search <query>`** with a pick list (slskd API). |
@@ -36,7 +36,7 @@ Status: **done** = a command or timer covers it · **partial** = some of it · *
 ## Suggested order
 
 1. ~~`lazernet-since`~~ done 12-11.
-2. `discord-dm`: small, used often.
+2. ~~`discord-dm`~~ done 12-11.
 3. `media-failed`: the most common hands-on fix.
 4. `plex-scan`, `slsk-search`: small.
 5. `music-import`, `takeout-fetch`, `lazernet-why`, `vpn-bypass`: bigger, one at a time.
