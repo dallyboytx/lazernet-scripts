@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+# media-get — request media from the terminal, same flow as DMing lazernetbot.
+# The logic lives in the bot (/opt/lazernet/discord/cli.py); this just runs it with the bot's venv.
+#   media-get                 interactive (one request per line)
+#   media-get <request>       one-shot, e.g.  media-get severance  |  media-get track spoon
+#   media-get --help
+BOT=/opt/lazernet/discord
+exec "$BOT/venv/bin/python" "$BOT/cli.py" "$@"
