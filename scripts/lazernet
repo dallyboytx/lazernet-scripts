@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# lazernet — what can I run? The index of Lazernet's own commands, by task.
+#   lazernet                 everything, grouped
+#   lazernet help <word>     only lines matching <word> (e.g. lazernet help music)
+#   lazernet check           verify every listed command exists; exit 1 if any is missing
+#
+# The list below is static on purpose: help never runs a tool to ask it what it does.
+# Add a line when you add a command. Format:  group|command|what it does|example
+
+REGISTRY=$(cat <<'EOF'
+Media|media-get|Request TV/movies/books/music, same as DMing lazernetbot (interactive with no args)|media-get severance
+Media|media-get track <artist>|Music: pick the artist in Lidarr, then a tracking level|media-get track spoon
+Media|media-get get record <artist>|Music: top hit, everything monitored, search now|media-get get record lucero
+Media|torrent|Search public trackers and add a pick straight to qBittorrent (or a magnet/.torrent)|torrent big buck bunny
+Media|bandcamp-dl|Download a Bandcamp album you own|bandcamp-dl <url>
+Media|yt-dlp|Download video/audio from YouTube and most sites|yt-dlp -x <url>
+Downloads|media-status|What's coming: bot requests waiting + the whole download queue (-r / -q)|media-status
+Downloads|arr-queue-status|Full download queue: Sonarr, Radarr, Lidarr, Bindery, SAB, qBit|arr-queue-status
+Downloads|torrent-manage|qBittorrent summary; --errors, --stalled (reannounces)|torrent-manage --stalled
+Downloads|qbt-status|qBittorrent torrents, by category (needs /etc/lazernet/secrets.env)|qbt-status tv
+Downloads|qbt-rescan|Recheck a qBittorrent torrent's files|qbt-rescan
+Downloads|media-healer-control.sh|The media-healer (fixes stuck imports on a timer): status, logs, run-once, list-checks|media-healer-control.sh status
+Downloads|track-integrity-check|Find truncated audio files (duration vs MusicBrainz)|track-integrity-check
+Health|lazernet-snapshot|Whole-system state in one read (exit 0 ok, 1 warn, 2 critical); --json|lazernet-snapshot
+Health|lazernet-report|Long system report|lazernet-report
+Health|lazernet-fixnet.sh|Network diagnose + fix on core|lazernet-fixnet.sh
+Health|systemctl list-timers|Every scheduled job and when it last/next runs|systemctl list-timers
+Photos|immich-go|Import photos (e.g. a Google Takeout) into Immich|immich-go --help
+Notify|lznotify|DM Dallas on Discord|lznotify "backup done"
+Notify|discord-notify|Same, for scripts (always exits 0; --dry-run to test)|discord-notify --dry-run hi
+Secrets|lze|Run a command with Lazernet secrets in its environment|lze <cmd>
+Video|video-compress|Re-encode one file smaller|video-compress <file>
+EOF
+)
+
+case "${1:-}" in
+  ""|help|-h|--help)
+    filter="${2:-}"
+    [ "${1:-}" = "" ] && filter=""
+    echo "Lazernet commands  (lazernet help <word> to filter · lazernet check to verify)"
+    current=""
+    while IFS='|' read -r group cmd what example; do
+      if [ -n "$filter" ] && ! printf '%s %s %s %s' "$group" "$cmd" "$what" "$example" | grep -qi -- "$filter"; then
+        continue
+      fi
+      if [ "$group" != "$current" ]; then printf '\n%s\n' "$group"; current="$group"; fi
+      printf '  %-28s %s\n' "$cmd" "$what"
+      [ -n "$example" ] && [ "$example" != "$cmd" ] && printf '  %-28s   e.g. %s\n' "" "$example"
+    done <<< "$REGISTRY"
+    [ -z "$current" ] && echo "Nothing matches '$filter'." && exit 1
+    exit 0 ;;
+  check)
+    missing=0
+    while IFS='|' read -r _ cmd _ _; do
+      bin="${cmd%% *}"
+      if ! command -v "$bin" >/dev/null 2>&1; then echo "MISSING: $bin"; missing=1; fi
+    done <<< "$REGISTRY"
+    [ $missing = 0 ] && echo "All listed commands found." ; exit $missing ;;
+  *)
+    echo "usage: lazernet [help [word] | check]" >&2; exit 2 ;;
+esac
