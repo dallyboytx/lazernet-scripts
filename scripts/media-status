@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# media-status — what's coming: requests lazernetbot/media-get is waiting to deliver,
+# then the full download queue (arr-queue-status: Sonarr, Radarr, Lidarr, Bindery, SAB, qBit).
+#   media-status        both
+#   media-status -r     requests only
+#   media-status -q     queue only
+BOT=/opt/lazernet/discord
+case "${1:-}" in
+    -h|--help) sed -n 2,7p "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -q) exec arr-queue-status ;;
+    -r) exec "$BOT/venv/bin/python" "$BOT/cli.py" --requests ;;
+    "") "$BOT/venv/bin/python" "$BOT/cli.py" --requests; rc=$?
+        echo; arr-queue-status || rc=$?; exit $rc ;;
+    *) echo "usage: media-status [-r|-q]" >&2; exit 2 ;;
+esac
