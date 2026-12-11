@@ -26,23 +26,27 @@ Status: **done** = a command or timer covers it · **partial** = some of it · *
 
 ## Cleanup found while building this
 
-- `media-healer-control.sh enable-notify` / `disable-notify` still say "Telegram" (the healer sends to Discord now). Wording only.
-- `lazernet-since` used to miss every user-timer failure (bot timers, disk-watch…): fixed 12-11.
+Fixed 12-11:
+- `~/.local/bin/movie` and `tv` (API keys written into them) removed; `media-get` replaces them. Those keys appear only in the PRIVATE lazernet / lazernet-infra history; this public repo's history has no secrets (scanned 12-11).
+- `install.sh` symlinks every command into `~/.local/bin` and links the user timers; dotfiles only with `--dotfiles`. `qbt-status`/`qbt-rescan` made executable.
+- `discord-notify --help` prints usage (it used to DM "--help").
+- `cleanup_soulseek.py` reads the Lidarr key from config.xml at run time.
+- slskd `retention.search: 1440` (applied live, no restart): the 25,991 stored searches get purged.
+- Sonarr custom format "x265 / HEVC" now `\b[xh]\.?265\b|\bhevc\b` (also H265 / H.265); backup `/opt/lazernet/sonarr-cf2-backup-2026-12-11.json`.
+- slskd wedge: watched by `media-failed --watch` (reconnect once + DM).
+- `lazernet-since` user-timer failures: fixed.
+- Docs: https://docs.lazernet.org/how-to/command-line/ (all commands, "I want to…" table).
 
-- `~/.local/bin/movie` and `~/.local/bin/tv` have **API keys hardcoded** in them, and `media-get` replaces them. Delete them (and rotate the Sonarr/Radarr keys if those files were ever copied anywhere).
-- `gphotos-sync.timer` is still **enabled**, but it's a known 0-byte no-op (Google API scope). Disable it, or it hides the real Photos status.
-- `arr-queue-cleanup.sh` is retired but still on PATH as if usable. Remove or rename it `*.retired`.
-- `tg-notify-download.sh` (Telegram, retired 10-27) is still in `/usr/local/bin` and lazernet-infra.
-- `/usr/local/bin` has ~15 `*.bak*` files. They're in git (lazernet-infra), so they can go.
-- `scripts/install.sh` copies scripts into `/home/scripts`, which is not on PATH: `qbt-status` was unreachable until linked into `~/.local/bin` today. Switch install.sh to symlinking into `~/.local/bin` (no sudo needed).
-- `discord-notify --help` sends a DM saying "--help". It should print usage instead.
+Needs root: `~/cleanup-2026-12-11.sh` (review, then `sudo bash ~/cleanup-2026-12-11.sh`; it archives, never deletes):
+- disable `gphotos-sync.timer` (0-byte no-op)
+- move `arr-queue-cleanup.sh`, `tg-notify-download.sh` and the 19 `*.bak*` files out of `/usr/local/bin` (the .bak files are NOT in git, so archived to `/var/backups/lazernet-retired-2026-12-11/`)
+- `media-healer-control.sh` says Discord, not Telegram
+- logrotate: `/etc/logrotate.d/bandcamp-watch` `su dallas media` → `su root syslog` (failed 12-01: dallas can't create files in /var/log; recurs monthly). The 11-29 failure was fail2ban not up yet after the power-cut boot: one-off.
 
-- slskd wedged in "Disconnecting" 12-11 19:39 for ~20 min, every search/enqueue (Lidarr too) failed, nobody told. Its connection watchdog is **disabled**. Fixed by hand (`slsk-search --reconnect`). Now watched: `media-failed --watch` reconnects it once and DMs; if that fails, one DM until it's back (12-11).
-- `/opt/lazernet/slskd/cleanup_soulseek.py` has the Lidarr API key hardcoded.
-- slskd keeps every search: 25,991 stored, `search.db` 615 MB.
-
-- core `logrotate.service` failed 2× (12-01): not looked at.
-- NAS SSH is off (port 22 refused from core and model): enable in DSM if NAS-side logs are wanted.
+Needs Dallas:
+- certbot: Cloudflare token for oddfestwaxa80.com invalid ("9109 Invalid access token") since at least 11-25; cert valid to 2027-02-07. New token → `/etc/letsencrypt/` credentials file.
+- NAS SSH is off (port 22 refused from core and model): DSM → Control Panel → Terminal & SNMP, if NAS-side logs are wanted.
+- Optional: rotate Sonarr/Radarr/Lidarr API keys (they're in private git history). Every client that stores them (bot .env, Prowlarr, Bindery…) would need the new ones.
 
 ## Suggested order
 

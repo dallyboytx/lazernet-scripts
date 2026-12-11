@@ -47,6 +47,7 @@ case "${1:-}" in
     filter="${2:-}"
     [ "${1:-}" = "" ] && filter=""
     echo "Lazernet commands  (lazernet help <word> to filter · lazernet check to verify)"
+    echo "Full guide, searchable: https://docs.lazernet.org/how-to/command-line/"
     current=""
     while IFS='|' read -r group cmd what example; do
       if [ -n "$filter" ] && ! printf '%s %s %s %s' "$group" "$cmd" "$what" "$example" | grep -qi -- "$filter"; then
