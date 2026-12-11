@@ -18,7 +18,7 @@ Status: **done** = a command or timer covers it · **partial** = some of it · *
 | 4 | "Message Nick to resend…", "send Nick a message" | 3 | **done** | `discord-dm <name> [text]` (12-11): people.json names, asks before sending, mirrored to their log thread. |
 | 5 | Import a folder of music I downloaded (Hold Steady live shows, b-sides) and name/date it | ~5 | **gap** | Done by hand every time. Need **`music-import <dir>`**: match to artist, tag live albums with dates, move into Records, rescan. |
 | 6 | Plex rescan / "read the Plex token" | 3 | **done** | `plex-scan` (12-11): `plex-scan tv the agency`, `plex-scan music`, `plex-scan <path>`, `--wait`. Token is PLEX_TOKEN from secrets.env (Preferences.xml is plex-only and not needed). |
-| 7 | Search Soulseek for a specific album, outside the Lidarr queue | 3 | **gap** | Need **`slsk-search <query>`** with a pick list (slskd API). |
+| 7 | Search Soulseek for a specific album, outside the Lidarr queue | 3 | **done** | `slsk-search <query>` (12-11): album folders ranked (free slot, full album, FLAC/320, speed), `f N` tracklist, confirm, download to `Soulseek/<folder>/`; `--status`, `--reconnect`. Some artist names are blocked server-side; search the album title. |
 | 8 | Google Takeout: download the links, then restore into Immich | ~8 | **partial** | `immich-go` imports. Download step was painful each time (cookies, URLs). Need **`takeout-fetch <cookies> <urls…>`** + a written runbook. |
 | 9 | "X is getting a VPN block", "split-tunnel the iPad" | 2 | **gap** | Needs a Flint script: **`vpn-bypass <device> on|off`** + docs. |
 | 10 | "Core/model/NAS went down — why?", "lost the NAS mount" | 3 | **partial** | watchdog + `lazernet-fixnet.sh` exist. Missing **`lazernet-why`**: last boot reason, OOM/kernel errors, mount drops, from the journal. |
@@ -37,10 +37,14 @@ Status: **done** = a command or timer covers it · **partial** = some of it · *
 - `scripts/install.sh` copies scripts into `/home/scripts`, which is not on PATH: `qbt-status` was unreachable until linked into `~/.local/bin` today. Switch install.sh to symlinking into `~/.local/bin` (no sudo needed).
 - `discord-notify --help` sends a DM saying "--help". It should print usage instead.
 
+- slskd wedged in "Disconnecting" 12-11 19:39 for ~20 min, every search/enqueue (Lidarr too) failed, nobody told. Its connection watchdog is **disabled**. Fixed by hand (`slsk-search --reconnect`). Needs monitoring.
+- `/opt/lazernet/slskd/cleanup_soulseek.py` has the Lidarr API key hardcoded.
+- slskd keeps every search: 25,991 stored, `search.db` 615 MB.
+
 ## Suggested order
 
 1. ~~`lazernet-since`~~ done 12-11.
 2. ~~`discord-dm`~~ done 12-11.
 3. ~~`media-failed`~~ done 12-11.
-4. ~~`plex-scan`~~ done 12-11. `slsk-search`: small.
+4. ~~`plex-scan`~~, ~~`slsk-search`~~ done 12-11.
 5. `music-import`, `takeout-fetch`, `lazernet-why`, `vpn-bypass`: bigger, one at a time.

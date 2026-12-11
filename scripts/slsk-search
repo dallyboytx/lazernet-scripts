@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""slsk-search — search Soulseek (through slskd) and download a whole album folder.
+
+    slsk-search hold steady separation sunday     search, pick a folder by number, confirm, download
+    slsk-search --flac <query>                    only FLAC folders   (--mp3: only MP3)
+    slsk-search -n 30 <query>                     show 30 folders instead of 15
+    slsk-search --status                          manual + Lidarr Soulseek downloads not finished yet
+    slsk-search --reconnect                       reconnect slskd to the Soulseek server
+
+At the pick prompt: a number downloads that folder (asks first), "f 3" lists folder 3's
+tracks, "q" quits. Downloads land in /mnt/stow/Media/Downloads/Soulseek/<folder name>/
+(outside lidarr/, so the hourly cleanup leaves them alone). Nothing is imported: move the
+folder into Records yourself, then run `plex-scan music`.
+
+The key is SLSKD_KEY from the environment or /opt/lazernet/discord/.env. Never printed.
+Soulseek's server silently blocks some artist names: "hold steady" finds nothing, but
+"separation sunday" finds 50 folders. Search by album title when a band comes up empty.
+
+Exit: 0 ok, 1 no results / nothing chosen, 2 slskd unreachable or not logged in.
+"""
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+
+BASE = os.environ.get("SLSKD_URL", "http://localhost:5030") + "/api/v0"
+ENV_FILE = "/opt/lazernet/discord/.env"
+DEST = "/mnt/stow/Media/Downloads/Soulseek"
+AUDIO = {"flac", "mp3", "m4a", "ogg", "opus", "wav", "aac", "alac", "aiff", "ape", "wv"}
+DISC_WORDS = ("cd", "disc", "disk")
+
+
+class SlskError(Exception):
+    pass
+
+
+# ---------- API ----------
+
+def key():
+    k = os.environ.get("SLSKD_KEY")
+    if k:
+        return k
+    try:
+        with open(ENV_FILE) as f:
+            for line in f:
+                if line.startswith("SLSKD_KEY="):
+                    return line.split("=", 1)[1].strip().strip("\"'")
+    except OSError as e:
+        raise SlskError(f"can't read {ENV_FILE}: {e.strerror}")
+    raise SlskError(f"no SLSKD_KEY in the environment or {ENV_FILE}")
+
+
+def call(method, path, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(BASE + path, data=data, method=method,
+                                 headers={"X-API-Key": key(), "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            raw = r.read()
+    except urllib.error.HTTPError as e:
+        raise SlskError(f"slskd said {e.code} for {method} {path}" + (" (key rejected)" if e.code in (401, 403) else ""))
+    except (urllib.error.URLError, OSError) as e:
+        raise SlskError(f"can't reach slskd at {BASE}: {getattr(e, 'reason', e)}")
+    return json.loads(raw) if raw.strip() else None
+
+
+def logged_in(get=call):
+    s = get("GET", "/server")
+    return bool(s.get("isLoggedIn")), s.get("state", "?")
+
+
+def run_search(text, get=call, sleep=time.sleep, say=print, limit_s=120):
+    """Start a search, wait for it to finish, return its responses, delete it."""
+    sid = str(uuid.uuid4())
+    get("POST", "/searches", {"id": sid, "searchText": text, "searchTimeout": 10000,
+                              "responseLimit": 100, "fileLimit": 10000})
+    waited, shown = 0, -1
+    try:
+        while True:
+            sleep(2)
+            waited += 2
+            s = get("GET", f"/searches/{sid}")
+            if s.get("responseCount", 0) != shown:
+                shown = s.get("responseCount", 0)
+                say(f"\r  searching… {shown} people answered", end="", flush=True)
+            if s.get("isComplete") or waited >= limit_s:
+                break
+        if not s.get("isComplete"):
+            get("PUT", f"/searches/{sid}")          # stop it so the responses are saved
+            sleep(2)
+        say("")
+        # Responses are written when the search completes; a fetch right then can be empty.
+        for _ in range(4):
+            r = get("GET", f"/searches/{sid}/responses") or []
+            if r or not s.get("responseCount"):
+                return r
+            sleep(2)
+        return r
+    finally:
+        try:
+            get("DELETE", f"/searches/{sid}")
+        except SlskError:
+            pass
+
+
+def enqueue(username, files, get=call):
+    get("POST", f"/transfers/downloads/{urllib.parse.quote(username, safe='')}",
+        [{"filename": f["filename"], "size": f["size"]} for f in files])
+
+
+# ---------- shaping results ----------
+
+def ext(filename):
+    base = filename.replace("\\", "/").rsplit("/", 1)[-1]
+    return base.rsplit(".", 1)[-1].lower() if "." in base else ""
+
+
+def split_dir(filename):
+    """('dir\\path', 'file.ext'); peers send Windows or Unix separators."""
+    i = max(filename.rfind("\\"), filename.rfind("/"))
+    return (filename[:i], filename[i + 1:]) if i >= 0 else ("", filename)
+
+
+def label(directory):
+    """Folder name to show: last component, or 'Album / CD1' for disc folders."""
+    parts = [p for p in directory.replace("\\", "/").split("/") if p]
+    if not parts:
+        return "(top level)"
+    last = parts[-1]
+    if len(parts) > 1 and last.lower().replace(" ", "").rstrip("0123456789").rstrip("-_ ") in DISC_WORDS:
+        return f"{parts[-2]} / {last}"
+    return last
+
+
+def folders(responses, fmt=None):
+    """One entry per (user, directory) holding audio files that aren't locked."""
+    out = {}
+    for r in responses:
+        for f in r.get("files", []):
+            e = ext(f["filename"])
+            if e not in AUDIO or f.get("isLocked"):
+                continue
+            d, _ = split_dir(f["filename"])
+            k = (r["username"], d)
+            if k not in out:
+                out[k] = {"user": r["username"], "dir": d, "label": label(d), "files": [],
+                          "free": bool(r.get("hasFreeUploadSlot")), "speed": r.get("uploadSpeed") or 0,
+                          "queue": r.get("queueLength") or 0}
+            out[k]["files"].append(f)
+    res = []
+    for v in out.values():
+        exts = sorted({ext(f["filename"]) for f in v["files"]})
+        v["format"] = "/".join(e.upper() for e in exts)
+        rates = [f.get("bitRate") for f in v["files"] if f.get("bitRate")]
+        v["bitrate"] = min(rates) if rates else None
+        v["size"] = sum(f.get("size", 0) for f in v["files"])
+        v["files"].sort(key=lambda f: f["filename"])
+        if fmt and exts != [fmt]:
+            continue
+        res.append(v)
+    return rank(res)
+
+
+def quality(v):
+    if v["format"] == "FLAC":
+        return 3
+    if v["format"] == "MP3":
+        b = v["bitrate"] or 0
+        return 2 if b >= 256 else 1
+    return 0
+
+
+def rank(fs):
+    """Free slot first, then folders that look like full albums, quality, speed, short queue."""
+    def score(v):
+        n = len(v["files"])
+        return (v["free"], 4 <= n <= 40, quality(v), min(n, 25), v["speed"] / 1e6 - v["queue"] / 50)
+    return sorted(fs, key=score, reverse=True)
+
+
+def human(n):
+    for u in ("B", "KB", "MB", "GB"):
+        if n < 1024 or u == "GB":
+            return f"{n:.0f} {u}" if u in ("B", "KB", "MB") else f"{n:.1f} {u}"
+        n /= 1024
+
+
+def row(i, v):
+    q = v["format"] + (f" {v['bitrate']}" if v["format"] == "MP3" and v["bitrate"] else "")
+    slot = "free slot" if v["free"] else f"queue {v['queue']}"
+    return (f"{i:>3}. {v['label'][:60]}\n"
+            f"       {len(v['files'])} tracks, {q}, {human(v['size'])} — {v['user']} ({slot}, {human(v['speed'])}/s)")
+
+
+def tracklist(v):
+    return "\n".join(f"       {split_dir(f['filename'])[1]}" for f in v["files"])
+
+
+# ---------- status ----------
+
+def status_lines(users, show_done=False):
+    lines = []
+    for u in users:
+        for d in u.get("directories", []):
+            fs = d.get("files", [])
+            done = sum(1 for f in fs if f["state"] == "Completed, Succeeded")
+            bad = [f for f in fs if f["state"].startswith("Completed") and f["state"] != "Completed, Succeeded"]
+            live = [f for f in fs if not f["state"].startswith("Completed")]
+            if not live and not show_done:
+                continue
+            states = sorted({f["state"] for f in live})
+            pct = ""
+            if live:
+                tot = sum(f.get("size", 0) for f in fs) or 1
+                got = sum(f.get("bytesTransferred", 0) for f in fs)
+                pct = f" {100 * got // tot}%"
+            fail = f", {len(bad)} failed" if bad else ""
+            lines.append(f"{label(d['directory'])[:60]}  —  {done}/{len(fs)} done{fail}{pct}"
+                         f"  [{u['username']}]" + (f"  {', '.join(states)}" if states else ""))
+    return lines
+
+
+# ---------- interactive ----------
+
+def choose(fs, shown, ask=input, say=print):
+    """Return the chosen folder, or None to quit."""
+    while True:
+        try:
+            a = ask(f"\nPick 1-{shown} (f N = tracks, q = quit): ").strip().lower()
+        except EOFError:
+            return None
+        if a in ("q", "quit", ""):
+            return None
+        parts = a.split()
+        if len(parts) == 2 and parts[0] == "f" and parts[1].isdigit() and 1 <= int(parts[1]) <= shown:
+            say(tracklist(fs[int(parts[1]) - 1]))
+            continue
+        if a.isdigit() and 1 <= int(a) <= shown:
+            return fs[int(a) - 1]
+        say("Not one of the choices.")
+
+
+def download_flow(v, ask=input, say=print, get=call):
+    say(f"\n{v['label']} from {v['user']}:")
+    say(tracklist(v))
+    try:
+        yes = ask(f"Download these {len(v['files'])} files ({human(v['size'])})? [y/N] ").strip().lower()
+    except EOFError:
+        yes = ""
+    if yes not in ("y", "yes"):
+        say("Nothing downloaded.")
+        return 1
+    enqueue(v["user"], v["files"], get=get)
+    folder = split_dir(v["files"][0]["filename"])[0].replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    say(f"Queued. Files land in {DEST}/{folder}/")
+    say("Watch it with: slsk-search --status")
+    return 0
+
+
+def main(argv, ask=input, say=print):
+    args = list(argv)
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0 if args else 1
+    fmt, n, show_done = None, 15, False
+    rest = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--flac":
+            fmt = "flac"
+        elif a == "--mp3":
+            fmt = "mp3"
+        elif a == "--all":
+            show_done = True
+        elif a == "-n" and i + 1 < len(args) and args[i + 1].isdigit():
+            n = int(args[i + 1])
+            i += 1
+        else:
+            rest.append(a)
+        i += 1
+    try:
+        if rest and rest[0] == "--reconnect":
+            ok, st = logged_in()
+            if ok:
+                say(f"Already connected ({st}).")
+                return 0
+            call("PUT", "/server")
+            for _ in range(10):
+                time.sleep(2)
+                ok, st = logged_in()
+                if ok:
+                    say(f"Reconnected ({st}).")
+                    return 0
+            say(f"Still not logged in ({st}).")
+            return 2
+        if rest and rest[0] == "--status":
+            lines = status_lines(call("GET", "/transfers/downloads") or [], show_done)
+            say("\n".join(lines) if lines else "No Soulseek downloads in progress.")
+            return 0
+        query = " ".join(rest).strip()
+        if not query:
+            say("Give something to search for.")
+            return 1
+        ok, st = logged_in()
+        if not ok:
+            say(f"slskd isn't logged in to Soulseek (state: {st}). Try: slsk-search --reconnect")
+            return 2
+        say(f"Searching Soulseek for “{query}”…")
+        fs = folders(run_search(query, say=say), fmt)
+        if not fs:
+            say("Nothing found." + (" (try without --flac/--mp3)" if fmt else
+                " Soulseek's server blocks some artist names outright (e.g. 'hold steady'):"
+                " try just the album title, or fewer words."))
+            return 1
+        shown = min(n, len(fs))
+        say(f"{len(fs)} folders; best {shown}:\n")
+        for k, v in enumerate(fs[:shown], 1):
+            say(row(k, v))
+        v = choose(fs, shown, ask, say)
+        if not v:
+            return 1
+        return download_flow(v, ask, say)
+    except SlskError as e:
+        print(f"slsk-search: {e}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        say("")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
