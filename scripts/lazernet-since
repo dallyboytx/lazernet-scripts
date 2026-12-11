@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+"""lazernet-since — what happened on Lazernet since a time. Read-only.
+
+    lazernet-since              last 24 hours
+    lazernet-since 3d           also 12h, 90m, 2w
+    lazernet-since tuesday      since the start of the most recent Tuesday (or: yesterday, today)
+    lazernet-since 2026-12-08   since a date (or "2026-12-08 14:00")
+    --all                       don't cap the lists
+
+Sections: reboots · scheduled jobs (failures from any unit, run counts for Lazernet's
+own units) · media that arrived and downloads that failed (Sonarr, Radarr, Lidarr,
+Bindery) · what the media-healer flagged or did · alerts lazernetbot DMed Dallas ·
+requests still waiting. For what's true *right now*, use lazernet-snapshot.
+
+Exit: 0 fine · 1 a scheduled job failed in the window · 2 a source couldn't be read
+(it says which; a source it can't read is never shown as "nothing happened").
+Keys are read at runtime from each app's own config; nothing is embedded here."""
+
+import json
+import re
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+CAP = 10
+UNIT_DIR = Path("/etc/systemd/system")
+ARR = {
+    "sonarr": ("http://localhost:8989", "v3", "/var/lib/sonarr/config.xml", "includeSeries=true&includeEpisode=true"),
+    "radarr": ("http://localhost:7878", "v3", "/var/lib/radarr/config.xml", "includeMovie=true"),
+    "lidarr": ("http://localhost:8686", "v1", "/var/lib/lidarr/config.xml", "includeArtist=true&includeAlbum=true"),
+}
+BINDERY = "http://127.0.0.1:8788"
+BINDERY_KEYFILE = "/opt/lazernet/bindery/.apikey"
+SECRETS_ENV = "/etc/lazernet/secrets.env"
+BOT_CLI = ("/opt/lazernet/discord/venv/bin/python", "/opt/lazernet/discord/cli.py", "--requests")
+HEALER_UNITS = ("lazernet-media-healer", "lazernet-media-healer-orphans", "lazernet-media-healer-audioverify")
+REPLY_WINDOW = timedelta(minutes=5)     # a bot DM this soon after Dallas wrote is a reply, not an alert
+WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+
+# ── time ─────────────────────────────────────────────────────────────────────────
+def parse_since(text: str, now: datetime) -> datetime:
+    """`now` is local and aware. Returns an aware local datetime; ValueError if unreadable."""
+    t = text.strip().lower()
+    m = re.fullmatch(r"(\d+)\s*(m|min|h|d|w)", t)
+    if m:
+        n, unit = int(m.group(1)), m.group(2)
+        return now - {"m": timedelta(minutes=n), "min": timedelta(minutes=n), "h": timedelta(hours=n),
+                      "d": timedelta(days=n), "w": timedelta(weeks=n)}[unit]
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if t == "today":
+        return midnight
+    if t == "yesterday":
+        return midnight - timedelta(days=1)
+    for i, day in enumerate(WEEKDAYS):
+        if day.startswith(t) and len(t) >= 3:
+            back = (now.weekday() - i) % 7 or 7     # the most recent one before today
+            return midnight - timedelta(days=back)
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text.strip(), fmt).replace(tzinfo=now.tzinfo)
+        except ValueError:
+            pass
+    raise ValueError(f"can't read {text!r}: use 12h, 3d, 2w, yesterday, tuesday or 2026-12-08")
+
+
+def _utc(s: str) -> datetime:
+    """ISO from the *arr apps/Discord (Z or offset, up to nanoseconds) -> aware datetime."""
+    s = re.sub(r"(\.\d{6})\d+", r"\1", s.replace("Z", "+00:00"))
+    return datetime.fromisoformat(s)
+
+
+def _when(dt: datetime) -> str:
+    return dt.astimezone().strftime("%a %b %d %H:%M")
+
+
+# ── journal: reboots, jobs, healer ──────────────────────────────────────────────
+def own_units() -> set[str]:
+    return {p.name for p in UNIT_DIR.glob("*.service")}
+
+
+def summarize_jobs(entries: list[dict], own: set[str]) -> tuple[dict, dict]:
+    """systemd (PID 1) journal entries -> ({unit: clean runs} for own units,
+    {unit: [failure messages]} for any unit)."""
+    ok, failed = Counter(), defaultdict(list)
+    for e in entries:
+        unit, msg = e.get("UNIT") or "", e.get("MESSAGE") or ""
+        if not isinstance(msg, str) or not unit:
+            continue
+        if msg.endswith("Deactivated successfully.") and unit in own:
+            ok[unit] += 1
+        elif "Failed with result" in msg or msg.startswith("Failed to start"):
+            failed[unit].append(msg)
+    return dict(ok), dict(failed)
+
+
+FINDING = re.compile(r"\[FINDING\]\s+(\S+)\s+(WARNING|CRITICAL)\s+(.*?)\s+\| action: (.*)$")
+
+
+def summarize_healer(lines: list[str]) -> tuple[Counter, Counter]:
+    """Healer log lines -> (findings by (check, severity, title), real actions taken).
+    "would …" / "REPORT ONLY" / "none" are not actions."""
+    found, acted = Counter(), Counter()
+    for line in lines:
+        m = FINDING.search(line)
+        if not m:
+            continue
+        check, sev, detected, action = m.groups()
+        title = re.search(r"'([^']+)'", detected)
+        shown = title.group(1) if title else re.sub(r"\s*\(\d+ [^)]*\)", "", detected)[:90]
+        key = (check, sev, shown)
+        found[key] += 1
+        a = action.strip()
+        if not re.match(r"(would|report|none)", a, re.IGNORECASE):
+            acted[(check, key[2], re.sub(r"https?://\S+", "", a)[:80].strip())] += 1
+    return found, acted
+
+
+def journal_json(args: list[str]) -> list[dict]:
+    out = subprocess.run(["journalctl", "--no-pager", "-o", "json", *args],
+                         capture_output=True, text=True, timeout=120, check=True).stdout
+    return [json.loads(line) for line in out.splitlines() if line.strip()]
+
+
+def boots_since(since: datetime) -> list[datetime]:
+    out = subprocess.run(["journalctl", "--list-boots", "--no-pager", "-o", "json"],
+                         capture_output=True, text=True, timeout=30, check=True).stdout
+    boots = []
+    for b in json.loads(out):
+        start = datetime.fromtimestamp(int(b["first_entry"]) / 1e6, tz=timezone.utc)
+        if start >= since:
+            boots.append(start)
+    return boots
+
+
+# ── media ────────────────────────────────────────────────────────────────────────
+def _key(cfg: str) -> str:
+    key = ET.parse(cfg).getroot().findtext("ApiKey")
+    if not key:
+        raise RuntimeError(f"no ApiKey in {cfg}")
+    return key
+
+
+def _get(url: str, key: str, timeout: int = 30):
+    req = urllib.request.Request(url, headers={"X-Api-Key": key})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def arr_history(app: str, since: datetime) -> list[dict]:
+    base, v, cfg, include = ARR[app]
+    q = urllib.parse.quote(since.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+    return _get(f"{base}/api/{v}/history/since?date={q}&{include}", _key(cfg))
+
+
+def bindery_history(since: datetime) -> list[dict]:
+    key = Path(BINDERY_KEYFILE).read_text().strip()
+    rows, offset = [], 0
+    while True:      # newest first; page until older than `since`
+        page = _get(f"{BINDERY}/api/v1/history?limit=100&offset={offset}", key)["items"]
+        fresh = [r for r in page if _utc(r["createdAt"]) >= since]
+        rows += fresh
+        if len(fresh) < len(page) or not page:
+            return rows
+        offset += len(page)
+
+
+def media_lines(app: str, rows: list[dict]) -> tuple[list[str], list[str]]:
+    """History rows -> (arrived, failed) human lines, de-duplicated, newest first."""
+    arrived, failed = Counter(), Counter()
+    eps = defaultdict(set)
+    for r in rows:
+        ev = r.get("eventType")
+        if app == "sonarr":
+            s, e = r.get("series") or {}, r.get("episode") or {}
+            name = s.get("title") or r.get("sourceTitle", "?")
+            if ev == "downloadFolderImported":
+                eps[name].add((e.get("seasonNumber"), e.get("episodeNumber")))
+        elif app == "radarr":
+            m = r.get("movie") or {}
+            name = f"{m['title']} ({m.get('year')})" if m.get("title") else r.get("sourceTitle", "?")
+            if ev == "downloadFolderImported":
+                arrived[name] += 1
+        elif app == "lidarr":
+            a, al = r.get("artist") or {}, r.get("album") or {}
+            name = (f"{a.get('artistName')} — {al.get('title')}" if al.get("title")
+                    else r.get("sourceTitle", "?"))
+            if ev == "downloadImported":
+                arrived[name] += 1
+        else:   # bindery
+            b = r.get("book") or {}
+            name = f"{b.get('title') or r.get('sourceTitle', '?')} — {b.get('authorName', '?')}"
+            if ev == "bookImported":
+                arrived[name] += 1
+        if ev == "downloadFailed":
+            failed[name] += 1
+    if app == "sonarr":
+        arrived = Counter({n: len(e) for n, e in eps.items()})
+        out = [f"{n} ({k} episode{'s' if k != 1 else ''})" for n, k in arrived.items()]
+    else:
+        out = list(arrived)
+    fails = [f"{n}" + (f" ×{k}" if k > 1 else "") for n, k in failed.most_common()]
+    return out, fails
+
+
+# ── Discord DMs ──────────────────────────────────────────────────────────────────
+def _env(path: str) -> dict:
+    out = {}
+    for line in Path(path).read_text().splitlines():
+        if "=" in line and not line.lstrip().startswith("#"):
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip().strip("'\"")
+    return out
+
+
+def _discord(token: str, method: str, path: str, body=None):
+    req = urllib.request.Request(
+        "https://discord.com/api/v10" + path, method=method,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={"Authorization": f"Bot {token}", "Content-Type": "application/json",
+                 "User-Agent": "DiscordBot (https://lazernet.org, 1.0) lazernet-since"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.load(r)
+
+
+def bot_dms(since: datetime) -> tuple[list[dict], str]:
+    """Messages in the bot↔Dallas DM channel since `since` (oldest first), and the bot's id."""
+    env = _env(SECRETS_ENV)
+    token = env["DISCORD_TOKEN"]
+    me = _discord(token, "GET", "/users/@me")["id"]
+    ch = _discord(token, "POST", "/users/@me/channels", {"recipient_id": env["DISCORD_OWNER_ID"]})["id"]
+    msgs, before = [], None
+    while True:
+        page = _discord(token, "GET", f"/channels/{ch}/messages?limit=100" + (f"&before={before}" if before else ""))
+        fresh = [m for m in page if _utc(m["timestamp"]) >= since]
+        msgs += fresh
+        if len(fresh) < len(page) or not page:
+            break
+        before = page[-1]["id"]
+    return list(reversed(msgs)), me
+
+
+def _plain(text: str) -> str:
+    return re.sub(r"[*_`]|\\", "", text).strip()
+
+
+def summarize_dms(msgs: list[dict], bot_id: str) -> list[tuple[str, int, datetime]]:
+    """Bot alerts (not replies to Dallas) grouped by first line: [(line, count, last time)]."""
+    last_dallas, groups, order = None, {}, []
+    for m in msgs:
+        t = _utc(m["timestamp"])
+        if m["author"]["id"] != bot_id:
+            last_dallas = t
+            continue
+        if last_dallas and t - last_dallas <= REPLY_WINDOW:
+            continue
+        lines = [_plain(x) for x in (m.get("content") or "[embed]").splitlines() if _plain(x)] or ["[embed]"]
+        first = lines[0]
+        if len(first) < 30 and len(lines) > 1:     # a bare header ("Download complete"): say what
+            first += " · " + lines[-1]
+        first = first[:110]
+        if first not in groups:
+            order.append(first)
+            groups[first] = [0, t]
+        groups[first][0] += 1
+        groups[first][1] = t
+    return [(f, groups[f][0], groups[f][1]) for f in order]
+
+
+# ── report ───────────────────────────────────────────────────────────────────────
+class Report:
+    def __init__(self, cap: int | None):
+        self.cap, self.unreadable, self.job_failed = cap, [], False
+
+    def section(self, title: str):
+        print(f"\n── {title} " + "─" * max(0, 60 - len(title)))
+
+    def items(self, lines: list[str], indent: str = "  ", newest_last: bool = False):
+        """Capped list; `newest_last` keeps the end of the list (the most recent) instead."""
+        if self.cap is None or len(lines) <= self.cap:
+            shown, hidden = lines, 0
+        else:
+            shown, hidden = (lines[-self.cap:] if newest_last else lines[:self.cap]), len(lines) - self.cap
+        if hidden and newest_last:
+            print(f"{indent}… {hidden} earlier (--all)")
+        for line in shown:
+            print(indent + line)
+        if hidden and not newest_last:
+            print(f"{indent}… and {hidden} more (--all)")
+
+    def cant(self, what: str, err: Exception):
+        self.unreadable.append(what)
+        print(f"  ⚠️  couldn't read {what}: {type(err).__name__}: {err}")
+
+
+def main(argv: list[str]) -> int:
+    args = [a for a in argv if a != "--all"]
+    if args and args[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    now = datetime.now().astimezone()
+    try:
+        since = parse_since(" ".join(args) or "1d", now)
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 2
+    rep = Report(None if "--all" in argv else CAP)
+    print(f"Lazernet since {_when(since)}  ({(now - since).total_seconds() / 3600:.0f}h)")
+    jsince = since.strftime("%Y-%m-%d %H:%M:%S")
+
+    rep.section("Reboots")
+    try:
+        boots = boots_since(since)
+        rep.items([f"booted {_when(b)}" for b in boots] or ["none"])
+    except Exception as e:
+        rep.cant("boot list", e)
+
+    rep.section("Scheduled jobs")
+    try:
+        ok, failed = summarize_jobs(journal_json(["_PID=1", "--since", jsince]), own_units())
+        if failed:
+            rep.job_failed = True
+            print(f"  ❌ {len(failed)} unit(s) failed:")
+            rep.items([f"{u}  ×{len(msgs)}  ({msgs[-1].split(': ', 1)[-1]})" for u, msgs in
+                       sorted(failed.items(), key=lambda kv: -len(kv[1]))], "     ")
+        else:
+            print("  ✅ no failures")
+        if ok:
+            print("  ran cleanly: " + ", ".join(f"{u.removesuffix('.service')} ×{n}"
+                                                for u, n in sorted(ok.items(), key=lambda kv: -kv[1])))
+    except Exception as e:
+        rep.cant("systemd journal", e)
+
+    rep.section("Media")
+    for app, label in (("sonarr", "TV"), ("radarr", "Movies"), ("lidarr", "Music"), ("bindery", "Books")):
+        try:
+            rows = bindery_history(since) if app == "bindery" else arr_history(app, since)
+            arrived, fails = media_lines(app, rows)
+            print(f"  {label}: {len(arrived)} arrived" + (f", {len(fails)} failed downloads" if fails else ""))
+            rep.items(["+ " + a for a in arrived], "     ")
+            rep.items(["✗ " + f for f in fails], "     ")
+        except Exception as e:
+            rep.cant(f"{label} history ({app})", e)
+
+    rep.section("Media-healer")
+    try:
+        lines = [e.get("MESSAGE", "") for e in journal_json(
+            [x for u in HEALER_UNITS for x in ("-u", u)] + ["--since", jsince])]
+        found, acted = summarize_healer([m for m in lines if isinstance(m, str)])
+        if acted:
+            print(f"  fixed/acted {sum(acted.values())}×:")
+            rep.items([f"{c}: {t} — {a}" + (f" ×{n}" if n > 1 else "") for (c, t, a), n in acted.most_common()], "     ")
+        else:
+            print("  took no actions (report-only)")
+        if found:
+            print(f"  flagged {len(found)} distinct thing(s) for a human:")
+            rep.items([f"{sev[0]} {c}: {t}" for (c, sev, t), _ in found.most_common()], "     ")
+    except Exception as e:
+        rep.cant("media-healer journal", e)
+
+    rep.section("Alerts lazernetbot DMed you")
+    try:
+        msgs, bot_id = bot_dms(since.astimezone(timezone.utc))
+        dms = summarize_dms(msgs, bot_id)
+        rep.items([f"{_when(t)}  {f}" + (f"  (×{n})" if n > 1 else "") for f, n, t in dms] or ["none"], newest_last=True)
+    except Exception as e:
+        rep.cant("Discord DMs", e)
+
+    rep.section("Requests still waiting")
+    try:
+        out = subprocess.run(BOT_CLI, capture_output=True, text=True, timeout=30, check=True).stdout
+        rep.items([line.strip() for line in out.splitlines()[1:]] or ["none"])
+    except Exception as e:
+        rep.cant("bot requests", e)
+
+    print("\nRight now: lazernet-snapshot · queue: media-status")
+    if rep.unreadable:
+        print(f"⚠️  Incomplete: couldn't read {', '.join(rep.unreadable)}.")
+        return 2
+    return 1 if rep.job_failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
