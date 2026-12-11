@@ -190,3 +190,56 @@ def test_watch_end_to_end_with_fake_queue(tmp_path, monkeypatch):
     assert mf.watch(rows, NOW, send=lambda t: sent.append(t) or True, state_path=path) == 0
     assert mf.watch(rows, NOW, send=lambda t: sent.append(t) or True, state_path=path) == 0
     assert len(sent) == 1 and "Band — Refused — failed" in sent[0]
+
+
+# ── slskd login check (--watch) ─────────────────────────────────────────────────
+class FakeSlskd:
+    def __init__(self, states, put_fails=False):
+        self.states, self.puts, self.put_fails = list(states), 0, put_fails
+
+    def __call__(self, method, path):
+        if method == "PUT":
+            self.puts += 1
+            if self.put_fails:
+                raise OSError("nope")
+            return None
+        st = self.states.pop(0) if len(self.states) > 1 else self.states[0]
+        if st == "down":
+            raise OSError("connection refused")
+        return {"isLoggedIn": st == "Connected, LoggedIn", "state": st}
+
+
+def test_slskd_logged_in_is_silent(tmp_path):
+    sent = []
+    assert mf.slskd_check(send=sent.append, call=FakeSlskd(["Connected, LoggedIn"]), sleep=lambda s: None,
+                          state_path=tmp_path / "s.json")
+    assert sent == []
+
+
+def test_slskd_stuck_gets_reconnected_and_reported(tmp_path):
+    sent, fake = [], FakeSlskd(["Disconnecting", "Disconnecting", "Connected, LoggedIn"])
+    assert mf.slskd_check(send=lambda t: sent.append(t) or True, call=fake, sleep=lambda s: None,
+                          state_path=tmp_path / "s.json")
+    assert fake.puts == 1 and len(sent) == 1 and "reconnected" in sent[0] and "Disconnecting" in sent[0]
+
+
+def test_slskd_down_dms_once_then_back(tmp_path):
+    p, sent = tmp_path / "s.json", []
+    send = lambda t: sent.append(t) or True
+    for _ in range(3):
+        assert not mf.slskd_check(send=send, call=FakeSlskd(["Disconnecting"]), sleep=lambda s: None, state_path=p)
+    assert len(sent) == 1 and "reconnecting didn't work" in sent[0]
+    assert mf.slskd_check(send=send, call=FakeSlskd(["Connected, LoggedIn"]), sleep=lambda s: None, state_path=p)
+    assert len(sent) == 2 and sent[1].startswith("✅")
+    assert mf.slskd_check(send=send, call=FakeSlskd(["Connected, LoggedIn"]), sleep=lambda s: None, state_path=p)
+    assert len(sent) == 2
+
+
+def test_slskd_unreachable_and_failed_send_retries(tmp_path):
+    p, sent = tmp_path / "s.json", []
+    assert not mf.slskd_check(send=lambda t: False, call=FakeSlskd(["down"], put_fails=True),
+                              sleep=lambda s: None, state_path=p)
+    # the DM didn't go out, so the next run tries again
+    assert not mf.slskd_check(send=lambda t: sent.append(t) or True, call=FakeSlskd(["down"], put_fails=True),
+                              sleep=lambda s: None, state_path=p)
+    assert len(sent) == 1 and "unreachable" in sent[0]

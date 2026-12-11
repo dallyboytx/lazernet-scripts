@@ -37,7 +37,7 @@ Status: **done** = a command or timer covers it · **partial** = some of it · *
 - `scripts/install.sh` copies scripts into `/home/scripts`, which is not on PATH: `qbt-status` was unreachable until linked into `~/.local/bin` today. Switch install.sh to symlinking into `~/.local/bin` (no sudo needed).
 - `discord-notify --help` sends a DM saying "--help". It should print usage instead.
 
-- slskd wedged in "Disconnecting" 12-11 19:39 for ~20 min, every search/enqueue (Lidarr too) failed, nobody told. Its connection watchdog is **disabled**. Fixed by hand (`slsk-search --reconnect`). Needs monitoring.
+- slskd wedged in "Disconnecting" 12-11 19:39 for ~20 min, every search/enqueue (Lidarr too) failed, nobody told. Its connection watchdog is **disabled**. Fixed by hand (`slsk-search --reconnect`). Now watched: `media-failed --watch` reconnects it once and DMs; if that fails, one DM until it's back (12-11).
 - `/opt/lazernet/slskd/cleanup_soulseek.py` has the Lidarr API key hardcoded.
 - slskd keeps every search: 25,991 stored, `search.db` 615 MB.
 

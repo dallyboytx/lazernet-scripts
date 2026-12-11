@@ -6,7 +6,9 @@ download (rows sharing a downloadId are one download), each with a suggested fix
     media-failed --fix           go through them: pick an action for each, review, confirm
     media-failed --app lidarr    only one app (sonarr | radarr | lidarr)
     media-failed --watch         for the timer: DM Dallas about NEW problems (one DM per
-                                 download, never repeated) + a daily reminder of what's open
+                                 download, never repeated) + a daily reminder of what's open.
+                                 Also checks slskd is logged in to Soulseek: reconnects it once
+                                 and DMs; if that fails, one DM until it's back
 
 Kinds and the suggested action:
     stale    its episode/movie/album already has files   → r  remove the queue row only
@@ -55,6 +57,8 @@ STATE_FILE = Path.home() / ".local/state/media-failed/state.json"
 PENDING_FILE = Path("/opt/lazernet/discord/pending_requests.json")
 PEOPLE_FILE = Path("/opt/lazernet/discord/people.json")
 NOTIFY = "/usr/local/bin/discord-notify"
+SLSKD = "http://localhost:5030"
+SLSKD_ENV = "/opt/lazernet/discord/.env"
 SUGGEST = {"stale": "r", "failed": "b", "import": "s", "young": "s", "stuck": "b"}
 ACTION_WORDS = {"b": "blocklist + search", "r": "remove row", "s": "skip"}
 
@@ -387,6 +391,71 @@ def watch(rows_by_app: dict, now: datetime, send=notify, state_path: Path = STAT
     return 2 if (alert and not a_ok) or (remind and not r_ok) else 0
 
 
+def slskd_key() -> str:
+    for line_ in Path(SLSKD_ENV).read_text().splitlines():
+        if line_.startswith("SLSKD_KEY="):
+            return line_.split("=", 1)[1].strip().strip("\"'")
+    raise KeyError(f"no SLSKD_KEY in {SLSKD_ENV}")
+
+
+def slskd_call(method: str, path: str):
+    req = urllib.request.Request(SLSKD + path, method=method, headers={"X-API-Key": slskd_key()})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        raw = r.read()
+    return json.loads(raw) if raw.strip() else None
+
+
+def slskd_state(call=slskd_call) -> tuple[bool, str]:
+    """(logged in?, what it says). Unreachable counts as not logged in."""
+    try:
+        s = call("GET", "/api/v0/server")
+        return bool(s.get("isLoggedIn")), s.get("state", "?")
+    except Exception as e:
+        return False, f"unreachable ({type(e).__name__}: {e})"
+
+
+def slskd_check(send=None, call=slskd_call, sleep=None, state_path: Path = STATE_FILE) -> bool:
+    """slskd once sat in "Disconnecting" for 20 min (12-11) with every Soulseek search failing
+    and nobody told; its own watchdog is off. Not logged in → reconnect once, DM what happened.
+    Still down → one DM, then quiet until it's back (one ✅ DM). True = logged in."""
+    import time
+    send, sleep = send or notify, sleep or time.sleep
+    ok, st = slskd_state(call)
+    state = load_json(state_path, {})
+    was_down = state.get("slskd_down")
+    if not ok:
+        try:
+            call("PUT", "/api/v0/server")
+        except Exception:
+            pass
+        else:
+            for _ in range(10):
+                sleep(3)
+                ok, now_st = slskd_state(call)
+                if ok:
+                    break
+        if ok:
+            text = f"🔌 slskd wasn't logged in to Soulseek ({st}); media-failed --watch reconnected it."
+            if was_down:
+                text += " It had been down since the last alert."
+            if send(text) and was_down:
+                state.pop("slskd_down", None)
+                save_state(state, state_path)
+            print(f"slskd: was {st}, reconnected")
+            return True
+        print(f"slskd: {st}, reconnect failed")
+        if not was_down and send(f"⚠️ slskd is off Soulseek ({st}) and reconnecting didn't work: Lidarr's "
+                                 "Soulseek searches and downloads are failing. Try: slsk-search --reconnect, "
+                                 "or docker restart slskd."):
+            state["slskd_down"] = st
+            save_state(state, state_path)
+        return False
+    if was_down and send("✅ slskd is back on Soulseek."):
+        state.pop("slskd_down", None)
+        save_state(state, state_path)
+    return True
+
+
 def watch_reachability(unreadable: list, send=None, state_path: Path = STATE_FILE) -> bool:
     """Never mistake "couldn't look" for "all clear". One DM when an app becomes unreadable,
     one when it's back; the alert state is left alone meanwhile. True = all apps readable."""
@@ -492,7 +561,15 @@ def main(argv: list[str]) -> int:
             unreadable.append(app)
             print(f"⚠️  couldn't read {app}: {type(e).__name__}: {e}")
     if "--watch" in argv:
-        return 2 if not watch_reachability(unreadable) else watch(rows_by_app, now)
+        slsk_ok = slskd_check() if "lidarr" in apps else True
+        rc = 2 if not watch_reachability(unreadable) else watch(rows_by_app, now)
+        return rc if slsk_ok else 2
+    if "lidarr" in apps:
+        ok, st = slskd_state()
+        if not ok:
+            print(f"⚠️  slskd isn't logged in to Soulseek ({st}): Lidarr's Soulseek downloads fail. "
+                  "Fix: slsk-search --reconnect")
+            unreadable.append("slskd")
     # Stuck (no progress) needs the progress memory --watch keeps; read it, don't update it.
     state = load_json(STATE_FILE, {})
     progress = {}
