@@ -29,6 +29,7 @@ from pathlib import Path
 
 CAP = 10
 UNIT_DIR = Path("/etc/systemd/system")
+USER_UNIT_DIR = Path.home() / ".config/systemd/user"
 ARR = {
     "sonarr": ("http://localhost:8989", "v3", "/var/lib/sonarr/config.xml", "includeSeries=true&includeEpisode=true"),
     "radarr": ("http://localhost:7878", "v3", "/var/lib/radarr/config.xml", "includeMovie=true"),
@@ -39,6 +40,9 @@ BINDERY_KEYFILE = "/opt/lazernet/bindery/.apikey"
 SECRETS_ENV = "/etc/lazernet/secrets.env"
 BOT_CLI = ("/opt/lazernet/discord/venv/bin/python", "/opt/lazernet/discord/cli.py", "--requests")
 HEALER_UNITS = ("lazernet-media-healer", "lazernet-media-healer-orphans", "lazernet-media-healer-audioverify")
+# Not Lazernet's and harmless here: the desktop portal (no desktop session on a server) and
+# fwupd's metadata refresh. Their failures are counted under "ignored", not as failures.
+NOISE_UNITS = ("xdg-desktop-portal", "fwupd-refresh")
 REPLY_WINDOW = timedelta(minutes=5)     # a bot DM this soon after Dallas wrote is a reply, not an alert
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 
@@ -81,22 +85,28 @@ def _when(dt: datetime) -> str:
 
 # ── journal: reboots, jobs, healer ──────────────────────────────────────────────
 def own_units() -> set[str]:
-    return {p.name for p in UNIT_DIR.glob("*.service")}
+    return {p.name for d in (UNIT_DIR, USER_UNIT_DIR) for p in d.glob("*.service")}
 
 
 def summarize_jobs(entries: list[dict], own: set[str]) -> tuple[dict, dict]:
-    """systemd (PID 1) journal entries -> ({unit: clean runs} for own units,
-    {unit: [failure messages]} for any unit)."""
-    ok, failed = Counter(), defaultdict(list)
+    """systemd journal entries (PID 1 and the user manager) -> ({unit: clean runs} for own
+    units, {unit: [failure messages]} for any unit but NOISE_UNITS). PID 1 logs both
+    "Deactivated successfully" and "Finished"; the user manager only "Finished": a run is
+    counted once, as whichever of the two the unit logs more of."""
+    deact, fin, failed = Counter(), Counter(), defaultdict(list)
     for e in entries:
-        unit, msg = e.get("UNIT") or "", e.get("MESSAGE") or ""
+        unit, msg = e.get("UNIT") or e.get("USER_UNIT") or "", e.get("MESSAGE") or ""
         if not isinstance(msg, str) or not unit:
             continue
-        if msg.endswith("Deactivated successfully.") and unit in own:
-            ok[unit] += 1
-        elif "Failed with result" in msg or msg.startswith("Failed to start"):
-            failed[unit].append(msg)
-    return dict(ok), dict(failed)
+        if "Failed with result" in msg or msg.startswith("Failed to start"):
+            if not unit.startswith(NOISE_UNITS):
+                failed[unit].append(msg)
+        elif unit in own and msg.endswith("Deactivated successfully."):
+            deact[unit] += 1
+        elif unit in own and msg.startswith("Finished "):
+            fin[unit] += 1
+    ok = {u: max(deact[u], fin[u]) for u in set(deact) | set(fin)}
+    return ok, dict(failed)
 
 
 FINDING = re.compile(r"\[FINDING\]\s+(\S+)\s+(WARNING|CRITICAL)\s+(.*?)\s+\| action: (.*)$")
@@ -322,7 +332,10 @@ def main(argv: list[str]) -> int:
 
     rep.section("Scheduled jobs")
     try:
-        ok, failed = summarize_jobs(journal_json(["_PID=1", "--since", jsince]), own_units())
+        # System units (PID 1) and Dallas's user units (the bot's timers, media-failed-watch…).
+        entries = (journal_json(["_PID=1", "--since", jsince])
+                   + journal_json(["--user", "SYSLOG_IDENTIFIER=systemd", "--since", jsince]))
+        ok, failed = summarize_jobs(entries, own_units())
         if failed:
             rep.job_failed = True
             print(f"  ❌ {len(failed)} unit(s) failed:")

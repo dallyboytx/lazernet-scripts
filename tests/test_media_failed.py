@@ -96,3 +96,97 @@ def test_apply_counts_failures_and_still_does_the_rest():
     fails = mf.apply(_items(), {0: "b", 3: "b"}, say=lambda *_: None, remove_fn=boom,
                      search_fn=lambda app, ids: searched.append((app, ids)))
     assert fails == 1 and searched == [("sonarr", [44, 45])]     # the failed removal isn't searched
+
+
+def test_no_grab_record_is_flagged_not_claimed_as_blocklisted():
+    it = mf.Item("sonarr", "d", "failed", "The Agency (2024) (10 episodes)", "X", 
+                 "Aborted · Download wasn't grabbed by sonarr, skipping", [1], [2])
+    assert it.unblockable and "can't blocklist" in mf.line(1, it).replace("\n", " ")
+    said = []
+    mf.apply([it], {0: "b"}, say=said.append, remove_fn=lambda *a, **k: None, search_fn=lambda *a: None)
+    assert "not blocklisted" in said[0]
+
+
+# ── --watch ───────────────────────────────────────────────────────────────────
+def drow(rid, did, sizeleft, title="Big Album"):
+    return dict(lrow(rid, did, 7, title, status="downloading", state="downloading", tstatus="ok"), sizeleft=sizeleft)
+
+
+def test_no_progress_for_6h_becomes_stuck_and_progress_resets_the_clock():
+    state = {}
+    rows = [drow(1, "dl", 500)]
+    assert mf.stuck_items(mf.progress_rows("lidarr", rows, NOW), state, NOW) == []
+    later = NOW + timedelta(hours=7)
+    (it,) = mf.stuck_items(mf.progress_rows("lidarr", rows, later), state, later)
+    assert it.kind == "stuck" and it.suggestion == "b" and "no progress for 7h" in it.why and it.search_ids == [7]
+    moved = [drow(1, "dl", 400)]
+    assert mf.stuck_items(mf.progress_rows("lidarr", moved, later), state, later) == []
+
+
+def _failed_item(did="a", ref=("tv", 430769)):
+    return mf.Item("sonarr", did, "failed", "The Agency (2024) (10 episodes)", "X", "Aborted", [1], [2], ref)
+
+
+def test_alert_once_per_download_and_names_who_is_waiting():
+    state = {}
+    waiting = {("tv", 430769): ["Sabrina (6d)"]}
+    alert, remind = mf.plan_alerts([_failed_item()], state, NOW, waiting)
+    assert "The Agency (2024)" in alert and "Sabrina (6d) waiting" in alert and remind is None
+    mf.mark_sent(state, True, False, NOW)
+    assert mf.plan_alerts([_failed_item()], state, NOW + timedelta(minutes=30), waiting)[0] is None
+
+
+def test_failed_send_is_retried_next_run():
+    state = {}
+    mf.plan_alerts([_failed_item()], state, NOW, {})
+    mf.mark_sent(state, False, False, NOW)
+    assert mf.plan_alerts([_failed_item()], state, NOW, {})[0] is not None
+
+
+def test_stale_and_young_never_alert_and_fixed_items_are_forgotten():
+    state = {}
+    quiet = [mf.Item("lidarr", "s", "stale", "S", "S", ""), mf.Item("lidarr", "y", "young", "Y", "Y", "")]
+    assert mf.plan_alerts(quiet, state, NOW, {}) == (None, None)
+    mf.plan_alerts([_failed_item()], state, NOW, {})
+    mf.mark_sent(state, True, False, NOW)
+    mf.plan_alerts([], state, NOW, {})
+    assert state["open"] == {}
+
+
+def test_daily_reminder_after_a_day_once_per_day():
+    state = {}
+    mf.plan_alerts([_failed_item()], state, NOW, {})
+    mf.mark_sent(state, True, False, NOW)
+    next_day = (NOW + timedelta(days=2)).astimezone().replace(hour=10)
+    _, remind = mf.plan_alerts([_failed_item()], state, next_day, {})
+    assert remind and remind.startswith("🔁 Still open: 1 download problem (oldest 1d)")
+    mf.mark_sent(state, False, True, next_day)
+    assert mf.plan_alerts([_failed_item()], state, next_day + timedelta(hours=1), {})[1] is None
+
+
+def test_waiting_people_from_pending_requests():
+    pending = {"tv:430769:1:1": {"type": "tv", "item_id": 430769, "requesters": [8],
+                                 "requested_at": (datetime.now(timezone.utc) - timedelta(days=6)).isoformat()},
+               "book:x": {"type": "book", "item_id": "x", "requesters": [8]},
+               "movie:1": {"type": "movie", "item_id": 1, "requesters": [9], "ready": {}}}
+    assert mf.waiting_people(pending, {"8": "Sabrina"}) == {("tv", 430769): ["Sabrina (6d)"]}
+
+
+def test_unreadable_app_dms_once_then_once_when_back(tmp_path):
+    sent, path = [], tmp_path / "s.json"
+    send = lambda t: sent.append(t) or True        # noqa: E731
+    assert mf.watch_reachability(["lidarr"], send, path) is False
+    assert mf.watch_reachability(["lidarr"], send, path) is False
+    assert mf.watch_reachability([], send, path) is True
+    assert len(sent) == 2 and "can't read lidarr" in sent[0] and "again" in sent[1]
+
+
+def test_watch_end_to_end_with_fake_queue(tmp_path, monkeypatch):
+    monkeypatch.setattr(mf, "PENDING_FILE", tmp_path / "none.json")
+    monkeypatch.setattr(mf, "PEOPLE_FILE", tmp_path / "none2.json")
+    sent, path = [], tmp_path / "s.json"
+    rows = {"lidarr": [lrow(1, "x", 5, "Refused", status="warning", state="downloading", tstatus="ok",
+                            err="2 files downloaded, 10 failed")]}
+    assert mf.watch(rows, NOW, send=lambda t: sent.append(t) or True, state_path=path) == 0
+    assert mf.watch(rows, NOW, send=lambda t: sent.append(t) or True, state_path=path) == 0
+    assert len(sent) == 1 and "Band — Refused — failed" in sent[0]

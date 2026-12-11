@@ -5,12 +5,16 @@ download (rows sharing a downloadId are one download), each with a suggested fix
     media-failed                 list them (read-only)
     media-failed --fix           go through them: pick an action for each, review, confirm
     media-failed --app lidarr    only one app (sonarr | radarr | lidarr)
+    media-failed --watch         for the timer: DM Dallas about NEW problems (one DM per
+                                 download, never repeated) + a daily reminder of what's open
 
 Kinds and the suggested action:
     stale    its episode/movie/album already has files   → r  remove the queue row only
     failed   the download failed / stalled / lost files  → b  blocklist it and search again
     import   downloaded but won't import                 → s  skip (needs a look; reasons shown)
     young    stalled but under a day old                 → s  skip (give it time)
+    stuck    "downloading" but no progress for 6h+       → b  blocklist it and search again
+             (needs --watch running: it remembers progress between runs)
 
 Actions:  b blocklist + search again · r remove the row (download and files left alone) ·
           s skip · a use the suggestion for this and every remaining item · q stop choosing
@@ -21,13 +25,18 @@ Bindery (books) isn't covered yet: see arr-queue-status.
 
 Exit: 0 nothing failed · 1 failed items listed/left · 2 an app couldn't be read or a change failed."""
 
+import importlib.machinery
+import importlib.util
 import json
+import os
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 APPS = {
     "sonarr": ("http://localhost:8989", "v3", "/var/lib/sonarr/config.xml", "includeSeries=true&includeEpisode=true"),
@@ -38,7 +47,15 @@ SEARCH = {"sonarr": ("EpisodeSearch", "episodeIds", "episodeId"),
           "radarr": ("MoviesSearch", "movieIds", "movieId"),
           "lidarr": ("AlbumSearch", "albumIds", "albumId")}
 YOUNG = timedelta(hours=24)
-SUGGEST = {"stale": "r", "failed": "b", "import": "s", "young": "s"}
+NO_PROGRESS = timedelta(hours=6)
+REMIND_AFTER = timedelta(hours=24)       # open this long -> in the daily reminder
+REMIND_HOUR = 9                          # local hour the daily reminder may go out
+ALERT_KINDS = ("failed", "import", "stuck")   # stale/young are not worth a DM
+STATE_FILE = Path.home() / ".local/state/media-failed/state.json"
+PENDING_FILE = Path("/opt/lazernet/discord/pending_requests.json")
+PEOPLE_FILE = Path("/opt/lazernet/discord/people.json")
+NOTIFY = "/usr/local/bin/discord-notify"
+SUGGEST = {"stale": "r", "failed": "b", "import": "s", "young": "s", "stuck": "b"}
 ACTION_WORDS = {"b": "blocklist + search", "r": "remove row", "s": "skip"}
 
 
@@ -52,10 +69,17 @@ class Item:
     why: str
     row_ids: list = field(default_factory=list)
     search_ids: list = field(default_factory=list)   # episode/movie/album ids to search again
+    ref: tuple | None = None      # ("tv", tvdbId) / ("movie", tmdbId): matches bot requests
 
     @property
     def suggestion(self) -> str:
         return SUGGEST[self.kind]
+
+    @property
+    def unblockable(self) -> bool:
+        """The app has no grab record for it (e.g. "Download wasn't grabbed by sonarr"), so
+        blocklisting records nothing: the same release can be grabbed again."""
+        return "wasn't grabbed by" in self.why.lower()
 
 
 # ── classification (pure) ───────────────────────────────────────────────────────
@@ -81,6 +105,14 @@ def _name(app: str, row: dict) -> str:
     return f"{a.get('artistName', '?')} — {al['title']}"
 
 
+def _ref(app: str, row: dict) -> tuple | None:
+    if app == "sonarr" and (row.get("series") or {}).get("tvdbId"):
+        return ("tv", row["series"]["tvdbId"])
+    if app == "radarr" and (row.get("movie") or {}).get("tmdbId"):
+        return ("movie", row["movie"]["tmdbId"])
+    return None
+
+
 def _has_files(app: str, row: dict) -> bool:
     if app == "sonarr":
         return bool(row.get("episodeHasFile"))
@@ -97,7 +129,8 @@ def _reasons(row: dict) -> str:
         bits += [m.get("title", "")] + list(m.get("messages") or [])
     seen, out = set(), []
     for b in (x.strip() for x in bits):
-        if b and b != release and b not in seen and not b.lower().startswith("downloaded from user"):
+        if (b and b != release and b not in seen and not b.lower().startswith("downloaded from user")
+                and not b.startswith("One or more tracks expected in this release")):
             seen.add(b)
             out.append(b)
     return " · ".join(out)[:200]
@@ -122,9 +155,12 @@ def classify(app: str, row: dict, now: datetime) -> str | None:
     return "failed"
 
 
+RANK = {"failed": 0, "stuck": 0, "import": 1, "young": 2, "stale": 3}
+
+
 def group(app: str, rows: list[dict], now: datetime) -> list[Item]:
     """Queue rows -> one Item per downloadId (the worst kind among its rows wins)."""
-    rank = {"failed": 0, "import": 1, "young": 2, "stale": 3}
+    rank = RANK
     items: dict[str, Item] = {}
     names: dict[str, list] = {}
     id_key = SEARCH[app][2]
@@ -135,7 +171,8 @@ def group(app: str, rows: list[dict], now: datetime) -> list[Item]:
         did = row.get("downloadId") or f"row-{row.get('id')}"
         it = items.get(did)
         if it is None:
-            it = items[did] = Item(app, did, kind, _name(app, row), row.get("title") or "?", _reasons(row))
+            it = items[did] = Item(app, did, kind, _name(app, row), row.get("title") or "?", _reasons(row),
+                                   ref=_ref(app, row))
         elif rank[kind] < rank[it.kind]:
             it.kind = kind
         it.row_ids.append(row["id"])
@@ -197,10 +234,184 @@ def search(app: str, ids: list) -> None:
     call(app, "POST", "command", {"name": name, field_name: ids})
 
 
+# ── watch: progress memory, alerts, reminders (pure) ───────────────────────────
+def progress_rows(app: str, rows: list[dict], now: datetime) -> dict[str, dict]:
+    """Healthy, actively downloading downloads -> {downloadId: summary with bytes left}."""
+    out = {}
+    id_key = SEARCH[app][2]
+    for row in rows:
+        if classify(app, row, now) is not None or row.get("status") != "downloading":
+            continue
+        did = row.get("downloadId")
+        if not did:
+            continue
+        d = out.setdefault(did, {"app": app, "name": _name(app, row), "release": row.get("title") or "?",
+                                 "sizeleft": 0, "row_ids": [], "search_ids": [], "ref": _ref(app, row)})
+        d["sizeleft"] = max(d["sizeleft"], int(row.get("sizeleft") or 0))
+        d["row_ids"].append(row["id"])
+        sid = row.get(id_key)
+        if sid and sid not in d["search_ids"]:
+            d["search_ids"].append(sid)
+    return out
+
+
+def stuck_items(progress: dict, state: dict, now: datetime) -> list[Item]:
+    """Downloads whose bytes-left hasn't moved for NO_PROGRESS, per the remembered state.
+    Updates state["progress"] in place (only for downloads seen now; others are dropped)."""
+    seen, out = state.get("progress", {}), []
+    fresh = {}
+    for did, d in progress.items():
+        prev = seen.get(did)
+        if prev and prev.get("sizeleft") == d["sizeleft"]:
+            since = prev["since"]
+        else:
+            since = now.isoformat()
+        fresh[did] = {"sizeleft": d["sizeleft"], "since": since}
+        hours = (now - datetime.fromisoformat(since)).total_seconds() / 3600
+        if now - datetime.fromisoformat(since) >= NO_PROGRESS:
+            out.append(Item(d["app"], did, "stuck", d["name"], d["release"],
+                            f"no progress for {hours:.0f}h ({d['sizeleft'] / 1e9:.1f} GB left)",
+                            d["row_ids"], d["search_ids"], d["ref"]))
+    state["progress"] = fresh
+    return out
+
+
+def waiting_people(pending: dict, names: dict) -> dict[tuple, list[str]]:
+    """Bot requests still waiting: {("tv", tvdbId) | ("movie", tmdbId): ["Sabrina (6d)"]}."""
+    out = {}
+    now = datetime.now(timezone.utc)
+    for entry in pending.values():
+        if not isinstance(entry, dict) or "ready" in entry or entry.get("type") not in ("tv", "movie"):
+            continue
+        try:
+            days = (now - datetime.fromisoformat(entry["requested_at"])).days
+        except (KeyError, TypeError, ValueError):
+            days = None
+        stored = entry.get("names") or {}
+        for uid in entry.get("requesters") or []:
+            who = names.get(str(uid)) or stored.get(str(uid)) or str(uid)
+            out.setdefault((entry["type"], entry.get("item_id")), []).append(
+                who + (f" ({days}d)" if days is not None else ""))
+    return out
+
+
+def alert_line(it: Item, waiting: dict) -> str:
+    who = waiting.get(it.ref) if it.ref else None
+    return (f"• [{it.app}] {it.name} — {it.kind}" + (f" · ⏳ {', '.join(who)} waiting" if who else "")
+            + (f"\n   {it.why[:160]}" if it.why else ""))
+
+
+def plan_alerts(items: list[Item], state: dict, now: datetime, waiting: dict) -> tuple[str | None, str | None]:
+    """(new-problems DM, daily-reminder DM), each None when there's nothing to say.
+    Updates state["open"] (first seen per downloadId) but NOT the alerted/reminded marks:
+    mark_sent() does that only after the DM went out."""
+    open_ = state.setdefault("open", {})
+    current = {it.download_id: it for it in items if it.kind in ALERT_KINDS}
+    for did in list(open_):
+        if did not in current:
+            del open_[did]                       # fixed or gone: forget it
+    new = []
+    for did, it in current.items():
+        rec = open_.setdefault(did, {"first_seen": now.isoformat(), "alerted": None})
+        if rec.get("alerted") != it.kind:        # new, or e.g. stuck -> failed
+            new.append(it)
+    alert = None
+    if new:
+        alert = (f"⚠️ {len(new)} download problem{'s' if len(new) != 1 else ''}:\n"
+                 + "\n".join(alert_line(it, waiting) for it in new)
+                 + "\nFix: media-failed --fix   (list: media-failed)")
+    remind = None
+    last = state.get("reminded_on")
+    old = [it for did, it in current.items()
+           if now - datetime.fromisoformat(open_[did]["first_seen"]) >= REMIND_AFTER]
+    local = now.astimezone()
+    if old and local.hour >= REMIND_HOUR and last != local.date().isoformat():
+        oldest = max(now - datetime.fromisoformat(open_[it.download_id]["first_seen"]) for it in old)
+        remind = (f"🔁 Still open: {len(old)} download problem{'s' if len(old) != 1 else ''} "
+                  f"(oldest {oldest.days}d):\n" + "\n".join(alert_line(it, waiting) for it in old[:15])
+                  + (f"\n… and {len(old) - 15} more" if len(old) > 15 else "")
+                  + "\nFix: media-failed --fix")
+    state["_new"] = [(it.download_id, it.kind) for it in new]
+    return alert, remind
+
+
+def mark_sent(state: dict, alert_sent: bool, remind_sent: bool, now: datetime) -> None:
+    if alert_sent:
+        for did, kind in state.get("_new", []):
+            if did in state.get("open", {}):
+                state["open"][did]["alerted"] = kind
+    if remind_sent:
+        state["reminded_on"] = now.astimezone().date().isoformat()
+    state.pop("_new", None)
+
+
+def load_json(path: Path, default):
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return default
+
+
+def save_state(state: dict, path: Path = STATE_FILE) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".state-")
+    with os.fdopen(fd, "w") as f:
+        json.dump(state, f, indent=1)
+    os.replace(tmp, path)
+
+
+def notify(text: str) -> bool:
+    """DM Dallas through discord-notify's send(): True only if it was delivered."""
+    loader = importlib.machinery.SourceFileLoader("discord_notify_cli", NOTIFY)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("discord_notify_cli", loader))
+    loader.exec_module(mod)
+    return mod.send(text)
+
+
+def watch(rows_by_app: dict, now: datetime, send=notify, state_path: Path = STATE_FILE) -> int:
+    state = load_json(state_path, {})
+    items, progress = [], {}
+    for app, rows in rows_by_app.items():
+        items += group(app, rows, now)
+        progress.update(progress_rows(app, rows, now))
+    items += stuck_items(progress, state, now)
+    waiting = waiting_people(load_json(PENDING_FILE, {}), load_json(PEOPLE_FILE, {}))
+    alert, remind = plan_alerts(items, state, now, waiting)
+    a_ok = send(alert) if alert else False
+    r_ok = send(remind) if remind else False
+    mark_sent(state, a_ok, r_ok, now)
+    save_state(state, state_path)
+    open_n = len(state.get("open", {}))
+    print(f"{open_n} open problem(s); alert {'sent' if a_ok else 'FAILED' if alert else 'none'}, "
+          f"reminder {'sent' if r_ok else 'FAILED' if remind else 'none'}")
+    return 2 if (alert and not a_ok) or (remind and not r_ok) else 0
+
+
+def watch_reachability(unreadable: list, send=None, state_path: Path = STATE_FILE) -> bool:
+    """Never mistake "couldn't look" for "all clear". One DM when an app becomes unreadable,
+    one when it's back; the alert state is left alone meanwhile. True = all apps readable."""
+    send = send or notify
+    state = load_json(state_path, {})
+    before = sorted(state.get("unreadable", []))
+    now_bad = sorted(unreadable)
+    if now_bad != before:
+        text = (f"⚠️ media-failed --watch can't read {', '.join(now_bad)}: download problems there aren't "
+                "being watched until it can." if now_bad else
+                f"✅ media-failed --watch can read {', '.join(before)} again.")
+        if send(text):
+            state["unreadable"] = now_bad
+            save_state(state, state_path)
+    if now_bad:
+        print(f"couldn't read {', '.join(now_bad)}")
+    return not now_bad
+
+
 # ── terminal ────────────────────────────────────────────────────────────────────
 def line(i: int, it: Item) -> str:
     return (f"[{i}] {it.app:6} {it.kind:6} {it.name}\n"
             f"       {it.release}" + (f"\n       why: {it.why}" if it.why else "")
+            + (f"\n       ⚠️  {it.app} has no grab record for this: b removes it and searches, but can't"
+               " blocklist it — check the next grab isn't the same release" if it.unblockable else "")
             + f"\n       suggested: {it.suggestion} ({ACTION_WORDS[it.suggestion]})")
 
 
@@ -243,7 +454,8 @@ def apply(items: list[Item], chosen: dict[int, str], say=print, remove_fn=remove
                 to_search.setdefault(it.app, []).extend(x for x in it.search_ids if x not in to_search.get(it.app, []))
             else:
                 remove_fn(it.app, it.row_ids, blocklist=False, from_client=False)
-            say(f"  ✅ {ACTION_WORDS[a]}: {it.name}")
+            say(f"  ✅ {ACTION_WORDS[a]}: {it.name}" + ("  (⚠️ not blocklisted: no grab record)"
+                                                       if a == "b" and it.unblockable else ""))
         except Exception as e:
             failures += 1
             say(f"  ❌ {it.name}: {type(e).__name__}: {e}")
@@ -271,13 +483,23 @@ def main(argv: list[str]) -> int:
             return 2
         apps = [argv[i + 1]]
     now = datetime.now(timezone.utc)
-    items, unreadable = [], []
+    items, unreadable, rows_by_app = [], [], {}
     for app in apps:
         try:
-            items += group(app, queue(app), now)
+            rows_by_app[app] = queue(app)
+            items += group(app, rows_by_app[app], now)
         except Exception as e:
             unreadable.append(app)
             print(f"⚠️  couldn't read {app}: {type(e).__name__}: {e}")
+    if "--watch" in argv:
+        return 2 if not watch_reachability(unreadable) else watch(rows_by_app, now)
+    # Stuck (no progress) needs the progress memory --watch keeps; read it, don't update it.
+    state = load_json(STATE_FILE, {})
+    progress = {}
+    for app, rows in rows_by_app.items():
+        progress.update(progress_rows(app, rows, now))
+    items += stuck_items(progress, dict(state), now)
+    items.sort(key=lambda i: (RANK[i.kind], i.name.lower()))
     if not items:
         print("No failed or stuck downloads." + (" (but see the warnings above)" if unreadable else ""))
         return 2 if unreadable else 0

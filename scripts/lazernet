@@ -16,7 +16,7 @@ Media|bandcamp-dl|Download a Bandcamp album you own|bandcamp-dl <url>
 Media|yt-dlp|Download video/audio from YouTube and most sites|yt-dlp -x <url>
 Downloads|media-status|What's coming: bot requests waiting + the whole download queue (-r / -q)|media-status
 Downloads|arr-queue-status|Full download queue: Sonarr, Radarr, Lidarr, Bindery, SAB, qBit|arr-queue-status
-Downloads|media-failed|Failed/stuck downloads, one per download, with a suggested fix; --fix to act (asks first)|media-failed --fix
+Downloads|media-failed|Failed/stuck/no-progress downloads, one per download, suggested fix; --fix to act (asks first). A timer runs --watch every 30 min and DMs new problems|media-failed --fix
 Downloads|torrent-manage|qBittorrent summary; --errors, --stalled (reannounces)|torrent-manage --stalled
 Downloads|qbt-status|qBittorrent torrents, by category (needs /etc/lazernet/secrets.env)|qbt-status tv
 Downloads|qbt-rescan|Recheck a qBittorrent torrent's files|qbt-rescan

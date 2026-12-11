@@ -14,6 +14,7 @@ Status: **done** = a command or timer covers it · **partial** = some of it · *
 | 1 | "How's the conversion/encoding/sync going?", "did X finish?", "anything happen while I was out?" | ~15 | **done** | `lazernet-since [3d\|tuesday\|2026-12-08]` (12-11): reboots, failed jobs, media arrived/failed, healer findings, alerts DMed, waiting requests. Current state: `lazernet-snapshot`. |
 | 2 | "Track/add <title>", "did they come in?", "check if the downloads grabbed" | ~12 | **done** | `media-get`, `media-status` (12-11). |
 | 3 | "Clean up the failed ones", "look at the N import failures", "clear them" | ~8 | **done** | `media-failed` (12-11): lists failed/stuck downloads by downloadId with a suggested fix; `--fix` walks them (blocklist+search, remove stale row, skip), confirms, batches one search per app. Import failures still need a human look (reasons shown). Bindery not covered yet. |
+| 3b | "Things half-download or get stuck and I never hear about it" | (12-11) | **done** | `media-failed-watch.timer` (user timer, every 30 min): one DM per new failed/import-blocked/no-progress-6h download (names who is waiting on it), a daily 9am reminder of anything open >24h, one DM if an app can't be read. Root cause it fixes: media-healer alerts once per *check*, so after the first blocked import (GoT, 381h ago) every later one was silent. Units in `systemd/`, symlinked into `~/.config/systemd/user`. |
 | 4 | "Message Nick to resend…", "send Nick a message" | 3 | **done** | `discord-dm <name> [text]` (12-11): people.json names, asks before sending, mirrored to their log thread. |
 | 5 | Import a folder of music I downloaded (Hold Steady live shows, b-sides) and name/date it | ~5 | **gap** | Done by hand every time. Need **`music-import <dir>`**: match to artist, tag live albums with dates, move into Records, rescan. |
 | 6 | Plex rescan / "read the Plex token" | 3 | **gap** | Need **`plex-scan [music|tv|movies]`** (reads the token itself). |
@@ -24,6 +25,9 @@ Status: **done** = a command or timer covers it · **partial** = some of it · *
 | 11 | Docs/changelog updates, new features, plans | many | n/a | Building things is fine to do with AI. |
 
 ## Cleanup found while building this
+
+- `media-healer-control.sh enable-notify` / `disable-notify` still say "Telegram" (the healer sends to Discord now). Wording only.
+- `lazernet-since` used to miss every user-timer failure (bot timers, disk-watch…): fixed 12-11.
 
 - `~/.local/bin/movie` and `~/.local/bin/tv` have **API keys hardcoded** in them, and `media-get` replaces them. Delete them (and rotate the Sonarr/Radarr keys if those files were ever copied anywhere).
 - `gphotos-sync.timer` is still **enabled**, but it's a known 0-byte no-op (Google API scope). Disable it, or it hides the real Photos status.

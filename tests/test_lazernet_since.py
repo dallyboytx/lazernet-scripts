@@ -100,3 +100,14 @@ def test_dms_skip_replies_and_group_alerts():
     out = ls.summarize_dms(msgs, "bot")
     assert [(f, n) for f, n, _ in out] == [("🎉 Download complete · File: Ramones", 2),
                                             ("📷 immich: 968 missing originals are back.", 1)]
+
+
+def test_user_units_count_too():
+    entries = [{"USER_UNIT": "disk-watch.service", "MESSAGE": "disk-watch.service: Failed with result 'exit-code'."},
+               {"USER_UNIT": "media-failed-watch.service", "MESSAGE": "Finished media-failed-watch.service - x."},
+               {"USER_UNIT": "xdg-desktop-portal.service", "MESSAGE": "Failed to start xdg-desktop-portal.service"},
+               {"UNIT": "setlist-sync.service", "MESSAGE": "setlist-sync.service: Deactivated successfully."},
+               {"UNIT": "setlist-sync.service", "MESSAGE": "Finished setlist-sync.service - Setlist."}]
+    ok, failed = ls.summarize_jobs(entries, {"media-failed-watch.service", "setlist-sync.service"})
+    assert ok == {"media-failed-watch.service": 1, "setlist-sync.service": 1}     # not double-counted
+    assert set(failed) == {"disk-watch.service"}                                  # portal is noise

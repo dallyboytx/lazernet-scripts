@@ -1,0 +1,8 @@
+[Unit]
+Description=media-failed --watch: DM Dallas about new failed/stuck downloads (lazernet-scripts)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/lazernet-scripts/scripts/media-failed --watch
+TimeoutStartSec=300
