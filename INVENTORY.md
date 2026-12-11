@@ -19,7 +19,7 @@ Status: **done** = a command or timer covers it · **partial** = some of it · *
 | 5 | Import a folder of music I downloaded (Hold Steady live shows, b-sides) and name/date it | ~5 | **done** | `music-import <dir>` (12-11): one album or a folder of them → `Records/<Artist>/<Album>/NN - Title`; live shows named `YYYY-MM-DD Venue, City` from the folder name; tags (album, albumartist, N/T, disc, date); world-readable; Plex rescan + Live tag/locked title. Copies by default (`--move`), never merges into an existing album, warns if Lidarr's Audio folder seems to have it. Venues still need checking against setlist.fm by hand (`e N` edits). |
 | 6 | Plex rescan / "read the Plex token" | 3 | **done** | `plex-scan` (12-11): `plex-scan tv the agency`, `plex-scan music`, `plex-scan <path>`, `--wait`. Token is PLEX_TOKEN from secrets.env (Preferences.xml is plex-only and not needed). |
 | 7 | Search Soulseek for a specific album, outside the Lidarr queue | 3 | **done** | `slsk-search <query>` (12-11): album folders ranked (free slot, full album, FLAC/320, speed), `f N` tracklist, confirm, download to `Soulseek/<folder>/`; `--status`, `--reconnect`. Some artist names are blocked server-side; search the album title. |
-| 8 | Google Takeout: download the links, then restore into Immich | ~8 | **partial** | `immich-go` imports. Download step was painful each time (cookies, URLs). Need **`takeout-fetch <cookies> <urls…>`** + a written runbook. |
+| 8 | Google Takeout: download the links, then restore into Immich | ~8 | **done (download)** | `takeout-fetch` (12-11): `links <file|->` saves them privately and fixes Firefox's wrong `i=`; each round resumes every part with checked HTTP ranges (never restarts over data, never saves a sign-in page, one download per part), deletes the cookie file; `--watch` runs a round per fresh cookie file and DMs progress; `status`, `verify`, `clean`. `takeout-fetch --help` is the runbook (Firefox + scp steps). Import/restore into Immich stays separate (immich-go / `~/takeout-restore.py`). |
 | 9 | "X is getting a VPN block", "split-tunnel the iPad" | 2 | **gap** | Needs a Flint script: **`vpn-bypass <device> on|off`** + docs. |
 | 10 | "Core/model/NAS went down — why?", "lost the NAS mount" | 3 | **partial** | watchdog + `lazernet-fixnet.sh` exist. Missing **`lazernet-why`**: last boot reason, OOM/kernel errors, mount drops, from the journal. |
 | 11 | Docs/changelog updates, new features, plans | many | n/a | Building things is fine to do with AI. |
@@ -47,4 +47,4 @@ Status: **done** = a command or timer covers it · **partial** = some of it · *
 2. ~~`discord-dm`~~ done 12-11.
 3. ~~`media-failed`~~ done 12-11.
 4. ~~`plex-scan`~~, ~~`slsk-search`~~ done 12-11.
-5. ~~`music-import`~~ done 12-11. `takeout-fetch`, `lazernet-why`, `vpn-bypass`: bigger, one at a time.
+5. ~~`music-import`~~, ~~`takeout-fetch`~~ done 12-11. `lazernet-why`, `vpn-bypass`: bigger, one at a time.

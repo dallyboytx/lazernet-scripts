@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+"""takeout-fetch — download a Google Takeout export to the NAS, in rounds, resuming each part.
+
+    takeout-fetch links <file|->     save the download links (one per line; "-" = paste, Ctrl-D)
+    takeout-fetch                    one round now, using the cookie file (then deletes it)
+    takeout-fetch --watch            wait for each fresh cookie file, run a round, DM Dallas
+                                     how far it got, repeat until every part is complete
+    takeout-fetch status             each part: downloaded / total, complete or not
+    takeout-fetch verify             test each complete part's archive (slow: reads it all)
+    takeout-fetch clean              delete the saved links and any cookie file (not the downloads)
+    --dest DIR                       where parts go (with `links`; default
+                                     /mnt/stow/Playground/takeout-YYYY-MM)
+
+How Takeout downloads work (learned the hard way, 12-10/12-11):
+  * Links: on the Mac in Firefox, takeout.google.com/manage → Download on a part → when it
+    starts, Cmd+Shift+Y → right-click it → Copy Download Link → cancel it. Once per part.
+    Those links don't change. The Download *button's* link only returns a sign-in page.
+  * Firefox's copied links carry the wrong part index (i=0,1,2,0,1,2,0): the i= value, not the
+    file name, picks the part. `links` fixes i to (part number - 1).
+  * Google also wants the browser's cookies, and they go stale after ~13 minutes, so a 300 GB
+    export takes several rounds. Each round: Firefox, Takeout tab → cookies.txt add-on →
+    Current Site, then on the Mac:
+        scp ~/Downloads/cookies-takeout-google-com.txt dallas@192.168.1.114:~/takeout-cookies.txt \\
+          && rm ~/Downloads/cookies-takeout-google-com.txt
+    The cookie file is a Google sign-in: it is deleted after every round.
+  * Every part resumes exactly where it stopped (HTTP ranges, checked); a part is never
+    restarted from zero over existing data, and never downloaded twice at once.
+
+Next step after it's complete: the photos go into Immich (immich-go, or ~/takeout-restore.py
+for restoring lost originals). This tool only downloads.
+Exit: 0 all parts complete · 1 not complete yet / nothing to do · 2 errors (bad links, cookies).
+"""
+import fcntl
+import http.cookiejar
+import json
+import os
+import re
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+STATE_DIR = Path.home() / ".local/state/takeout-fetch"
+LINKS = STATE_DIR / "links.json"
+COOKIE_PLACES = [Path.home() / "takeout-cookies.txt", Path.home() / "cookies.txt",
+                 Path.home() / "cookies-takeout-google-com.txt"]
+NOTIFY = "/usr/local/bin/discord-notify"
+CHUNK = 8 * 1024 * 1024
+GOOD_MAGIC = (b"\x1f\x8b", b"PK")                # .tgz / .zip
+PART_RE = re.compile(r"-(\d{3})\.(tgz|zip)$")
+
+
+# ── links ───────────────────────────────────────────────────────────────────────
+def part_name(url: str) -> str:
+    return urllib.parse.unquote(urllib.parse.urlsplit(url).path.rsplit("/", 1)[-1])
+
+
+def fix_index(url: str) -> tuple[str, bool]:
+    """Set i= to (part number - 1) from the file name. Returns (url, changed?)."""
+    m = PART_RE.search(part_name(url))
+    if not m:
+        return url, False
+    want = str(int(m.group(1)) - 1)
+    parts = urllib.parse.urlsplit(url)
+    q = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+    changed = False
+    out = []
+    for k, v in q:
+        if k == "i" and v != want:
+            v, changed = want, True
+        out.append((k, v))
+    if not any(k == "i" for k, _ in q):
+        out.append(("i", want))
+        changed = True
+    return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(out))), changed
+
+
+def parse_links(text: str) -> tuple[list[str], list[str]]:
+    """(fixed urls sorted by part, notes). Only Takeout download links are kept."""
+    urls, notes = {}, []
+    for u in re.findall(r"https://[^\s\"'<>]+", text):
+        host = urllib.parse.urlsplit(u).netloc
+        if "takeout" not in host and "takeout" not in u:
+            notes.append(f"skipped (not a Takeout link): {host}")
+            continue
+        if "takeout.google.com/takeout/download" in u:
+            notes.append("skipped a Download-button link (it only returns a sign-in page): "
+                         "use Firefox's Copy Download Link instead")
+            continue
+        fixed, changed = fix_index(u)
+        name = part_name(fixed)
+        if changed:
+            notes.append(f"{name}: fixed the part index (i=)")
+        urls[name] = fixed
+    return [urls[k] for k in sorted(urls)], notes
+
+
+def save_links(urls, dest, path=None):
+    path = path or LINKS
+    path.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump({"dest": str(dest), "urls": urls, "totals": {}}, f, indent=1)
+    os.replace(tmp, path)
+
+
+def load(path=None) -> dict:
+    path = path or LINKS
+    return json.loads(path.read_text())
+
+
+def save(state, path=None):
+    path = path or LINKS
+    tmp = path.with_suffix(".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(state, f, indent=1)
+    os.replace(tmp, path)
+
+
+# ── downloading one part ────────────────────────────────────────────────────────
+class Resp:
+    """What download_part needs from an HTTP response."""
+    def __init__(self, status, headers, body):
+        self.status, self.headers, self.body = status, headers, body
+
+    def read(self, n):
+        return self.body.read(n)
+
+
+def http_open(url, start, jar):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) takeout-fetch"})
+    if start:
+        req.add_header("Range", f"bytes={start}-")
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    try:
+        r = opener.open(req, timeout=60)
+        return Resp(r.status, r.headers, r)
+    except urllib.error.HTTPError as e:
+        return Resp(e.code, e.headers, e)
+
+
+def content_range(h: str | None) -> tuple[int | None, int | None]:
+    """'bytes 100-199/1000' → (100, 1000); 'bytes */1000' → (None, 1000)."""
+    m = re.match(r"bytes\s+(?:(\d+)-\d+|\*)/(\d+|\*)", h or "")
+    if not m:
+        return None, None
+    return (int(m.group(1)) if m.group(1) else None), (int(m.group(2)) if m.group(2) != "*" else None)
+
+
+def download_part(url, path: Path, jar, totals: dict, open_fn=http_open, progress=None) -> str:
+    """Resume one part. Returns a one-line result. totals[name] is learned from the server."""
+    name = path.name
+    lock = open(path.with_name("." + name + ".lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return f"{name}: already downloading in another process — skipped"
+    try:
+        have = path.stat().st_size if path.exists() else 0
+        if totals.get(name) and have == totals[name]:
+            return f"{name}: complete"
+        r = open_fn(url, have, jar)
+        if r.status == 416:
+            _, total = content_range(r.headers.get("Content-Range"))
+            if total is not None and total == have:
+                totals[name] = total
+                return f"{name}: complete"
+            return f"{name}: server says the range is wrong (have {have}, total {total}) — check it by hand"
+        if r.status in (400, 401, 403):
+            return f"{name}: HTTP {r.status} — cookies stale (or link wrong); needs a fresh cookie file"
+        if r.status == 206:
+            start, total = content_range(r.headers.get("Content-Range"))
+            if start != have:
+                return f"{name}: server resumed at {start}, file has {have} — not appending"
+            mode = "ab"
+        elif r.status == 200:
+            if have:
+                return f"{name}: server ignored the resume request — not restarting over {have} bytes"
+            start, total = 0, int(r.headers.get("Content-Length") or 0) or None
+            mode = "wb"
+        else:
+            return f"{name}: HTTP {r.status}"
+        first = r.read(CHUNK)
+        if start == 0 and not first.startswith(GOOD_MAGIC):
+            kind = "a web page (sign-in?)" if b"<html" in first[:2000].lower() or b"<!doctype" in first[:200].lower() \
+                else "not a tgz/zip"
+            return f"{name}: got {kind} instead of the file — cookies stale or wrong link"
+        if b"<!doctype html" in first[:200].lower():
+            return f"{name}: got a web page mid-file — not appending"
+        if total:
+            totals[name] = total
+        got = have
+        with open(path, mode) as f:
+            chunk = first
+            try:
+                while chunk:
+                    f.write(chunk)
+                    got += len(chunk)
+                    if progress:
+                        progress(name, got)
+                    chunk = r.read(CHUNK)
+            except (OSError, TimeoutError) as e:
+                f.flush()
+                return f"{name}: stopped at {gb(got)} of {gb(total)} ({type(e).__name__}) — next round resumes"
+        if total and got >= total:
+            return f"{name}: complete ({gb(got)})"
+        return f"{name}: stopped at {gb(got)} of {gb(total)} — next round resumes"
+    finally:
+        fcntl.flock(lock, fcntl.LOCK_UN)
+        lock.close()
+
+
+def gb(n):
+    return "?" if not n else f"{n / 1e9:.1f} GB"
+
+
+# ── rounds ──────────────────────────────────────────────────────────────────────
+def find_cookies(given=None) -> Path | None:
+    for p in ([Path(given)] if given else COOKIE_PLACES):
+        if p.is_file() and p.stat().st_size > 0:
+            return p
+    return None
+
+
+def load_jar(path: Path):
+    """Netscape cookies.txt. Some exporters leave off the header line Python insists on."""
+    jar = http.cookiejar.MozillaCookieJar()
+    text = path.read_text()
+    if not re.match(r"#( Netscape)? HTTP Cookie File", text):
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = STATE_DIR / ".cookies.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write("# Netscape HTTP Cookie File\n" + text)
+        try:
+            jar.load(str(tmp), ignore_discard=True, ignore_expires=True)
+        finally:
+            tmp.unlink(missing_ok=True)
+    else:
+        jar.load(str(path), ignore_discard=True, ignore_expires=True)
+    if not len(jar):
+        raise ValueError("no cookies in it")
+    return jar
+
+
+def status_rows(state) -> list[tuple[str, int, int | None, bool]]:
+    dest = Path(state["dest"])
+    rows = []
+    for u in state["urls"]:
+        n = part_name(u)
+        p = dest / n
+        have = p.stat().st_size if p.exists() else 0
+        tot = state["totals"].get(n)
+        rows.append((n, have, tot, bool(tot) and have == tot))
+    return rows
+
+
+def status_text(state) -> str:
+    rows = status_rows(state)
+    done = sum(1 for r in rows if r[3])
+    have = sum(r[1] for r in rows)
+    lines = [f"{'✅' if ok else '…'} {n}  {gb(h)} / {gb(t)}" for n, h, t, ok in rows]
+    return "\n".join(lines) + f"\n{done}/{len(rows)} parts complete, {gb(have)} on disk in {state['dest']}"
+
+
+def run_round(state, jar, open_fn=http_open, say=print, tick=30) -> list[str]:
+    dest = Path(state["dest"])
+    dest.mkdir(parents=True, exist_ok=True)
+    results, prog = {}, {}
+    todo = [u for u, row in zip(state["urls"], status_rows(state)) if not row[3]]
+
+    def work(u):
+        results[u] = download_part(u, dest / part_name(u), jar, state["totals"], open_fn,
+                                   lambda n, g: prog.__setitem__(n, g))
+    threads = [threading.Thread(target=work, args=(u,), daemon=True) for u in todo]
+    for t in threads:
+        t.start()
+    last = time.time()
+    while any(t.is_alive() for t in threads):
+        time.sleep(1)
+        if tick and time.time() - last >= tick:
+            last = time.time()
+            say(f"--- {datetime.now():%H:%M}  {gb(sum(prog.values()))} on disk for the parts downloading")
+    for t in threads:
+        t.join()
+    save(state)
+    return [results[u] for u in todo]
+
+
+def notify(text):
+    import importlib.machinery
+    import importlib.util
+    try:
+        loader = importlib.machinery.SourceFileLoader("discord_notify_cli", NOTIFY)
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("discord_notify_cli", loader))
+        loader.exec_module(mod)
+        return mod.send(text)
+    except Exception:
+        return False
+
+
+def one_round(state, cookie_path, say=print, open_fn=http_open, keep=False) -> int:
+    try:
+        jar = load_jar(cookie_path)
+    except Exception as e:
+        say(f"Can't read the cookie file {cookie_path}: {e}")
+        return 2
+    finally:
+        if not keep:
+            cookie_path.unlink(missing_ok=True)
+    say(f"Round started {datetime.now():%H:%M}: cookie file read{'' if keep else ' and deleted'}.")
+    res = run_round(state, jar, open_fn, say)
+    for r in res:
+        say("  " + r)
+    say(status_text(state))
+    rows = status_rows(state)
+    if all(r[3] for r in rows):
+        return 0
+    return 2 if res and all("cookies stale" in r or "instead of the file" in r for r in res) else 1
+
+
+# ── commands ────────────────────────────────────────────────────────────────────
+def cmd_links(args, say=print, read_stdin=sys.stdin.read):
+    dest = None
+    if "--dest" in args:
+        i = args.index("--dest")
+        dest = args[i + 1] if i + 1 < len(args) else None
+        args = args[:i] + args[i + 2:]
+    if not args:
+        say("takeout-fetch links <file|->")
+        return 1
+    if args[0] == "-":
+        say("Paste the links, then Ctrl-D:")
+        text = read_stdin()
+    else:
+        text = Path(args[0]).read_text()
+    urls, notes = parse_links(text)
+    for n in notes:
+        say("  " + n)
+    if not urls:
+        say("No Takeout download links found.")
+        return 2
+    dest = dest or f"/mnt/stow/Playground/takeout-{datetime.now():%Y-%m}"
+    save_links(urls, dest)
+    if args[0] != "-":
+        say(f"(you can delete {args[0]} now: the links are saved privately)")
+    say(f"Saved {len(urls)} links ({part_name(urls[0])} … {part_name(urls[-1])}); parts go to {dest}")
+    say("Next: export cookies (see takeout-fetch --help), copy them to ~/takeout-cookies.txt, "
+        "then run: takeout-fetch --watch")
+    return 0
+
+
+def main(argv, say=print):
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    if argv and argv[0] == "links":
+        return cmd_links(argv[1:], say)
+    if argv and argv[0] == "clean":
+        for p in [LINKS, *COOKIE_PLACES]:
+            if p.exists():
+                p.unlink()
+                say(f"deleted {p}")
+        return 0
+    if not LINKS.exists():
+        say("No links saved yet: takeout-fetch links <file|->   (takeout-fetch --help for how to get them)")
+        return 1
+    state = load()
+    if argv and argv[0] == "status":
+        say(status_text(state))
+        return 0 if all(r[3] for r in status_rows(state)) else 1
+    if argv and argv[0] == "verify":
+        return verify(state, say)
+    keep = "--keep-cookies" in argv
+    given = argv[argv.index("--cookies") + 1] if "--cookies" in argv and argv.index("--cookies") + 1 < len(argv) else None
+    if "--watch" in argv:
+        say("Waiting for a cookie file (~/takeout-cookies.txt or ~/cookies.txt). Ctrl-C to stop.")
+        while True:
+            if all(r[3] for r in status_rows(state)):
+                say("All parts complete.")
+                notify(f"✅ Takeout download complete.\n{status_text(state)}")
+                return 0
+            c = find_cookies(given)
+            if not c:
+                time.sleep(3)
+                continue
+            time.sleep(2)                        # let scp finish writing
+            rc = one_round(state, c, say, keep=False)
+            if rc != 0:
+                notify("📦 Takeout round finished; send fresh cookies to continue "
+                       "(Firefox → cookies.txt → Current Site, scp to ~/takeout-cookies.txt).\n"
+                       + status_text(state))
+    c = find_cookies(given)
+    if not c:
+        say("No cookie file. Put one at ~/takeout-cookies.txt (takeout-fetch --help shows how).")
+        say(status_text(state))
+        return 1
+    return one_round(state, c, say, keep=keep)
+
+
+def verify(state, say=print, run=None) -> int:
+    import subprocess
+    run = run or subprocess.run
+    bad = 0
+    for n, have, tot, ok in status_rows(state):
+        p = Path(state["dest"]) / n
+        if not ok:
+            say(f"…  {n}: not complete, skipped")
+            bad += 1
+            continue
+        cmd = ["gzip", "-t", str(p)] if n.endswith(".tgz") else ["unzip", "-tqq", str(p)]
+        say(f"   testing {n} ({gb(have)})…")
+        r = run(cmd, capture_output=True, text=True)
+        say(f"{'✅' if r.returncode == 0 else '❌'} {n}" + ("" if r.returncode == 0 else f": {r.stderr.strip()[:200]}"))
+        bad += r.returncode != 0
+    return 0 if not bad else 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        sys.exit(1)

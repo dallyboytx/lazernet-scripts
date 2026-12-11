@@ -30,6 +30,7 @@ Health|lazernet-snapshot|Whole-system state in one read (exit 0 ok, 1 warn, 2 cr
 Health|lazernet-report|Long system report|lazernet-report
 Health|lazernet-fixnet.sh|Network diagnose + fix on core|lazernet-fixnet.sh
 Health|systemctl list-timers|Every scheduled job and when it last/next runs|systemctl list-timers
+Photos|takeout-fetch|Download a Google Takeout to the NAS in rounds (fresh cookies each ~13 min); --help is the runbook|takeout-fetch --watch
 Photos|immich-go|Import photos (e.g. a Google Takeout) into Immich|immich-go --help
 Notify|discord-dm|DM Nick/Sabrina/Linda (people.json) as lazernetbot; asks first, --dry-run to preview|discord-dm nick "resend that request"
 Notify|lznotify|DM Dallas on Discord|lznotify "backup done"
