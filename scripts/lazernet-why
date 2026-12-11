@@ -1,0 +1,442 @@
+#!/usr/bin/env python3
+"""lazernet-why — why did core / model / the NAS go down, or lose the NAS mount?
+
+    lazernet-why                  last 7 days, all hosts
+    lazernet-why 2d               since a time: 12h, 3d, 2w, today, yesterday, monday, 2026-11-28
+    lazernet-why core | model | nas   one host (nas = what core and model saw of it)
+    lazernet-why --all            everything the journals still hold
+
+Read-only. For each host it reads the systemd journal (model's over ssh) and reports:
+  * boots: how each one ended — a clean shutdown/reboot (and who asked, if logged), or a
+    sudden stop (no shutdown recorded: power loss, hard hang, or reset), how long it was down,
+    and the warnings/errors in its last minutes
+  * both hosts stopping within 2 minutes of each other → a power cut (or shared cause)
+  * kernel trouble: OOM kills (which process), GPU hangs/resets, lockups, disk/FS errors,
+    machine-check (hardware) errors, panics/oopses, NIC link drops, overheating
+  * NAS: NFS "not responding" periods (start → OK, how long) seen by each host, and whether
+    the NAS answers now (NFS + DSM ports; uptime too if NAS ssh is on)
+  * services that crashed (killed, core-dumped) or restart-looped
+Exit: 0 nothing found · 1 something found · 2 a host couldn't be read.
+"""
+import json
+import re
+import socket
+import subprocess
+import sys
+from collections import defaultdict
+from datetime import datetime, timedelta
+
+HOSTS = {"core": [], "model": ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR", "model"]}
+NAS = "192.168.1.115"
+NAS_PORTS = {2049: "NFS", 5000: "DSM"}
+SAME_MOMENT = timedelta(minutes=2)
+TAIL_MINUTES = 10
+NFS_GAP = timedelta(minutes=10)
+
+CLEAN = re.compile(r"Journal stopped|Reached target.*(shutdown|reboot|poweroff|power-off|halt)\.target|"
+                   r"systemd-shutdown|Shutting down\.|System is (rebooting|powering down)|"
+                   r"Reached target (Shutdown|System Reboot|System Power Off)", re.I)
+REASON = [
+    (re.compile(r"COMMAND=\S*/(reboot|shutdown|poweroff|halt)\b.*", re.I), "{} ran by hand (sudo)"),
+    (re.compile(r"Power key pressed", re.I), "power button pressed"),
+    (re.compile(r"System is (rebooting|powering down)", re.I), "logind: system is {}"),
+    (re.compile(r"unattended-upgrade.*reboot", re.I), "unattended-upgrades reboot"),
+    (re.compile(r"watchdog.*(reboot|reset)", re.I), "a watchdog asked for it"),
+]
+KERNEL = [
+    ("OOM kill", re.compile(r"Out of memory: Killed process \d+ \(([^)]+)\)|oom-kill:.*task=([^,]+)")),
+    ("GPU hang/reset", re.compile(r"(amdgpu|i915|nvidia|xe).*(ring .*timeout|GPU reset|GPU hang|hang on|job timed out|Xid)", re.I)),
+    ("lockup", re.compile(r"soft lockup|hard LOCKUP|blocked for more than \d+ seconds|rcu_sched self-detected stall", re.I)),
+    ("disk/FS error", re.compile(r"I/O error|EXT4-fs error|BTRFS (error|critical)|XFS.*(error|corruption)|nvme.*(timeout|reset controller)|ata\d.*(failed command|hard resetting)", re.I)),
+    ("hardware (MCE)", re.compile(r"Machine check|mce: \[Hardware Error\]|Hardware Error|EDAC .*(CE|UE)", re.I)),
+    ("panic/oops", re.compile(r"Kernel panic|\bOops\b|\bBUG: |general protection fault", re.I)),
+    ("NIC link down", re.compile(r"Link is Down", re.I)),
+    ("overheating", re.compile(r"temperature above threshold|critical temperature|thermal.*shutdown", re.I)),
+]
+NFS_DOWN = re.compile(r"nfs: server (\S+) not responding")
+NFS_OK = re.compile(r"nfs: server (\S+) OK")
+SVC_BAD = re.compile(r"^(\S+\.service): (Main process exited, code=(killed|dumped).*|Failed with result '([^']+)'|"
+                     r"Scheduled restart job, restart counter is at (\d+))")
+SVC_IGNORE = ("certbot.service", "fwupd-refresh.service")   # known, reported by lazernet-since
+
+
+# ── time ────────────────────────────────────────────────────────────────────────
+def parse_since(word: str, now: datetime) -> datetime | None:
+    w = word.lower()
+    m = re.fullmatch(r"(\d+)([hdw])", w)
+    if m:
+        n, u = int(m.group(1)), m.group(2)
+        return now - {"h": timedelta(hours=n), "d": timedelta(days=n), "w": timedelta(weeks=n)}[u]
+    day = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    if w == "today":
+        return day
+    if w == "yesterday":
+        return day - timedelta(days=1)
+    days = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+    if w in days:
+        back = (now.weekday() - days.index(w)) % 7 or 7
+        return day - timedelta(days=back)
+    try:
+        return datetime.fromisoformat(word)
+    except ValueError:
+        return None
+
+
+def ago(d: timedelta) -> str:
+    s = int(d.total_seconds())
+    if s < 120:
+        return f"{s}s"
+    if s < 7200:
+        return f"{s // 60}m"
+    if s < 172800:
+        return f"{s // 3600}h{(s % 3600) // 60:02d}m"
+    return f"{s // 86400}d{(s % 86400) // 3600}h"
+
+
+def fmt(t: datetime) -> str:
+    return t.strftime("%a %m-%d %H:%M")
+
+
+# ── reading journals ────────────────────────────────────────────────────────────
+class ReadError(Exception):
+    pass
+
+
+def run(prefix, args, timeout=300) -> str:
+    cmd = prefix + [" ".join(_q(a) for a in args)] if prefix else args
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise ReadError(str(e))
+    if r.returncode not in (0, 1):        # journalctl --grep exits 1 on no match
+        raise ReadError(r.stderr.strip()[:200] or f"exit {r.returncode}")
+    return r.stdout
+
+
+def _q(a: str) -> str:
+    return a if re.fullmatch(r"[\w@%+=:,./-]+", a) else "'" + a.replace("'", "'\\''") + "'"
+
+
+def entries(text: str) -> list[dict]:
+    out = []
+    for line in text.splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        msg = d.get("MESSAGE")
+        if isinstance(msg, list):                      # journald sends binary messages as byte lists
+            msg = bytes(msg).decode("utf-8", "replace")
+        out.append({"t": datetime.fromtimestamp(int(d["__REALTIME_TIMESTAMP"]) / 1e6),
+                    "msg": msg or "", "boot": d.get("_BOOT_ID", ""), "ident": d.get("SYSLOG_IDENTIFIER", ""),
+                    "prio": int(d.get("PRIORITY", 6))})
+    return out
+
+
+def boots(prefix) -> list[dict]:
+    txt = run(prefix, ["journalctl", "--list-boots", "-o", "json", "--no-pager"])
+    try:
+        data = json.loads(txt)
+    except ValueError:
+        raise ReadError("journalctl --list-boots gave no JSON")
+    return [{"id": b["boot_id"], "idx": b["index"],
+             "first": datetime.fromtimestamp(b["first_entry"] / 1e6),
+             "last": datetime.fromtimestamp(b["last_entry"] / 1e6)} for b in data]
+
+
+def boot_tail(prefix, boot_id, n=400) -> list[dict]:
+    return entries(run(prefix, ["journalctl", "-b", boot_id, "-n", str(n), "-o", "json", "--no-pager"]))
+
+
+def grep(prefix, since: datetime, match: list[str], pattern: str) -> list[dict]:
+    return entries(run(prefix, ["journalctl", *match, "--since", since.strftime("%Y-%m-%d %H:%M:%S"),
+                                "--grep", pattern, "-o", "json", "--no-pager"]))
+
+
+# ── analysis (pure) ─────────────────────────────────────────────────────────────
+def boot_ending(tail: list[dict]) -> dict:
+    """How a finished boot ended, from its last journal entries."""
+    if not tail:
+        return {"clean": None, "why": "no entries", "last": None, "trouble": []}
+    last = tail[-1]["t"]
+    clean = any(CLEAN.search(e["msg"]) for e in tail[-80:])
+    why = None
+    for e in reversed(tail):
+        for pat, text in REASON:
+            m = pat.search(e["msg"])
+            if m:
+                why = text.format(*(g.lower() for g in m.groups() if g)) if "{}" in text else text
+                break
+        if why:
+            break
+    window = [e for e in tail if e["t"] >= last - timedelta(minutes=TAIL_MINUTES) and e["prio"] <= 3]
+    trouble = []
+    for e in window:
+        s = f"{e['t']:%H:%M:%S} {e['ident']}: {e['msg'][:140]}"
+        if s not in trouble:
+            trouble.append(s)
+    return {"clean": clean, "why": why, "last": last, "trouble": trouble[-6:]}
+
+
+def kernel_trouble(ents: list[dict]) -> dict:
+    """category → {'n', 'first', 'last', 'what': {detail: count}}"""
+    out = {}
+    for e in ents:
+        for cat, pat in KERNEL:
+            m = pat.search(e["msg"])
+            if not m:
+                continue
+            if cat == "NIC link down" and re.search(r"\b(veth|docker|br-|tailscale|wg)\w*", e["msg"]):
+                continue
+            c = out.setdefault(cat, {"n": 0, "first": e["t"], "last": e["t"], "what": defaultdict(int)})
+            c["n"] += 1
+            c["last"] = e["t"]
+            if cat == "OOM kill":
+                detail = next(g for g in m.groups() if g)
+            else:
+                detail = re.sub(r"\d+", "N", e["msg"])[:90]
+            c["what"][detail] += 1
+            break
+    return out
+
+
+def nfs_outages(ents: list[dict], now: datetime) -> list[dict]:
+    """[{server, start, end, last, n, ok}] from 'not responding' / 'OK' kernel lines.
+    An 'OK' ends an outage. Soft mounts never log OK, so a quiet gap of NFS_GAP, or a
+    reboot, also ends one (end = its last message, ok=False)."""
+    open_, done = {}, []
+    for e in sorted(ents, key=lambda e: e["t"]):
+        m = NFS_DOWN.search(e["msg"])
+        if m:
+            s = m.group(1)
+            o = open_.get(s)
+            if o and (e["boot"] != o["boot"] or e["t"] - o["last"] > NFS_GAP):
+                o["end"] = o["last"]
+                done.append(open_.pop(s))
+            o = open_.setdefault(s, {"server": s, "start": e["t"], "end": None, "last": e["t"], "n": 0,
+                                     "boot": e["boot"], "ok": False})
+            o["n"] += 1
+            o["last"] = e["t"]
+            continue
+        m = NFS_OK.search(e["msg"])
+        if m and m.group(1) in open_:
+            o = open_.pop(m.group(1))
+            o["end"], o["ok"] = e["t"], True
+            done.append(o)
+    for o in open_.values():
+        if now - o["last"] > NFS_GAP:
+            o["end"] = o["last"]
+        done.append(o)
+    return sorted(done, key=lambda o: o["start"])
+
+
+def service_trouble(ents: list[dict]) -> dict:
+    """unit → {'killed': n, 'dumped': n, 'failed': {result: n}, 'restarts': max counter, 'last'}"""
+    out = {}
+    for e in ents:
+        m = SVC_BAD.search(e["msg"])
+        if not m or m.group(1) in SVC_IGNORE:
+            continue
+        u = out.setdefault(m.group(1), {"killed": 0, "dumped": 0, "failed": defaultdict(int), "restarts": 0,
+                                        "last": e["t"]})
+        u["last"] = e["t"]
+        if m.group(3) == "killed":
+            u["killed"] += 1
+        elif m.group(3) == "dumped":
+            u["dumped"] += 1
+        elif m.group(4):
+            u["failed"][m.group(4)] += 1
+        elif m.group(5):
+            u["restarts"] = max(u["restarts"], int(m.group(5)))
+    return out
+
+
+def nfs_line(o) -> str:
+    if o["end"] is None:
+        return f"NAS ({o['server']}) not responding since {fmt(o['start'])} — still, as of {o['last']:%H:%M}"
+    how = "" if o["ok"] else " (last message; soft mounts log no OK)"
+    span = ago(o["end"] - o["start"]) if o["end"] > o["start"] else "<1m"
+    return (f"NAS ({o['server']}) not responding {fmt(o['start'])} → {o['end']:%H:%M}{how}, "
+            f"{span}, {o['n']} msgs")
+
+
+def same_moment(stops: dict) -> list[tuple[str, str, datetime]]:
+    """Sudden stops on different hosts within SAME_MOMENT of each other."""
+    pairs = []
+    hosts = sorted(stops)
+    for i, a in enumerate(hosts):
+        for b in hosts[i + 1:]:
+            for ta in stops[a]:
+                for tb in stops[b]:
+                    if abs(ta - tb) <= SAME_MOMENT:
+                        pairs.append((a, b, min(ta, tb)))
+    return pairs
+
+
+# ── report ──────────────────────────────────────────────────────────────────────
+def host_report(name, prefix, since, now, say) -> tuple[int, list[datetime], int]:
+    """Prints one host's sections; each section stands alone, so one slow or broken read
+    doesn't hide the rest. Returns (findings, sudden-stop times, sections unread)."""
+    found, sudden, unread = 0, [], 0
+    say(f"\n━━ {name} ━━")
+
+    def section(label, fn):
+        nonlocal unread
+        try:
+            fn()
+        except ReadError as e:
+            unread += 1
+            say(f"  ❌ couldn't read {label}: {e}")
+
+    def do_boots():
+        nonlocal found
+        bs = boots(prefix)
+        cur = next((b for b in bs if b["idx"] == 0), None)
+        if cur:
+            say(f"up since {fmt(cur['first'])} ({ago(now - cur['first'])})")
+        for i, b in enumerate(bs):
+            if b["idx"] == 0 or b["last"] < since:
+                continue
+            nxt = bs[i + 1]["first"] if i + 1 < len(bs) else None
+            end = boot_ending(boot_tail(prefix, b["id"]))
+            down = f", down {ago(nxt - b['last'])}" if nxt else ""
+            if end["clean"]:
+                say(f"  boot ended {fmt(b['last'])}: clean shutdown/reboot"
+                    + (f" ({end['why']})" if end["why"] else "") + down)
+                continue
+            found += 1
+            sudden.append(b["last"])
+            say(f"  ⚠️  boot ended {fmt(b['last'])}: SUDDEN STOP — no shutdown recorded"
+                f" (power loss, hard hang or reset){down}")
+            if end["trouble"]:
+                say(f"     errors in its last {TAIL_MINUTES} min:")
+                for t in end["trouble"]:
+                    say(f"       {t}")
+            else:
+                say(f"     no errors in its last {TAIL_MINUTES} min: points to power, not software")
+
+    def do_kernel():
+        nonlocal found
+        k = kernel_trouble(grep(prefix, since, ["_TRANSPORT=kernel"], "|".join(p.pattern for _, p in KERNEL)))
+        for cat, c in k.items():
+            found += 1
+            span = fmt(c["first"]) if c["n"] == 1 else f"{fmt(c['first'])} → {fmt(c['last'])}"
+            say(f"  ⚠️  {cat}: {c['n']}× ({span})")
+            for d, n in sorted(c["what"].items(), key=lambda x: -x[1])[:4]:
+                say(f"       {n}× {d}")
+
+    def do_nfs():
+        nonlocal found
+        for o in nfs_outages(grep(prefix, since, ["_TRANSPORT=kernel"], r"nfs: server \S+ (not responding|OK)"), now):
+            found += 1
+            say("  ⚠️  " + nfs_line(o))
+
+    def do_services():
+        nonlocal found
+        sv = service_trouble(grep(prefix, since, ["_PID=1"],
+                                  r"code=(killed|dumped)|Failed with result|restart counter is at"))
+        for u, st in sorted(sv.items(), key=lambda x: x[1]["last"]):
+            bits = []
+            if st["killed"]:
+                bits.append(f"killed {st['killed']}×")
+            if st["dumped"]:
+                bits.append(f"crashed (core dump) {st['dumped']}×")
+            for r, n in st["failed"].items():
+                bits.append(f"failed '{r}' {n}×")
+            if st["restarts"]:
+                bits.append(f"restart counter reached {st['restarts']}")
+            found += 1
+            say(f"  ⚠️  {u}: {', '.join(bits)} (last {fmt(st['last'])})")
+
+    section("its boots", do_boots)
+    section("kernel messages", do_kernel)
+    section("NFS messages", do_nfs)
+    section("service failures", do_services)
+    if not found and not unread:
+        say("  nothing found")
+    return found, sudden, unread
+
+
+def port_open(host, port, timeout=3) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def nas_now(say) -> int:
+    say(f"\n━━ nas ({NAS}) now ━━")
+    bad = 0
+    for p, what in NAS_PORTS.items():
+        ok = port_open(NAS, p)
+        bad += not ok
+        say(f"  {what} (:{p}) {'answers' if ok else '⚠️  NOT answering'}")
+    try:
+        r = subprocess.run(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=4", "-o", "LogLevel=ERROR",
+                            NAS, "uptime -s 2>/dev/null || uptime"], capture_output=True, text=True, timeout=10)
+        if r.returncode == 0 and r.stdout.strip():
+            say(f"  up since {r.stdout.strip()}")
+        else:
+            say("  (NAS ssh is off, so its own reboots/logs can't be read: DSM → Control Panel → "
+                "Terminal & SNMP → Enable SSH)")
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return bad
+
+
+def main(argv, say=print) -> int:
+    if "-h" in argv or "--help" in argv:
+        print(__doc__.strip())
+        return 0
+    now = datetime.now()
+    since = now - timedelta(days=7)
+    only = None
+    for a in argv:
+        if a in ("core", "model", "nas"):
+            only = a
+        elif a == "--all":
+            since = datetime(1970, 1, 2)
+        else:
+            s = parse_since(a, now)
+            if not s:
+                say(f"don't understand '{a}' (try 12h, 3d, yesterday, monday, 2026-11-28, --all)")
+                return 2
+            since = s
+    say(f"lazernet-why since {fmt(since) if since.year > 1970 else 'the start of the journals'}")
+    found, unread, stops = 0, [], {}
+    for name, prefix in HOSTS.items():
+        if only and only not in (name, "nas"):
+            continue
+        if only == "nas":
+            say(f"\n━━ NAS as seen from {name} ━━")
+            try:
+                nfs = nfs_outages(grep(prefix, since, ["_TRANSPORT=kernel"],
+                                       r"nfs: server \S+ (not responding|OK)"), now)
+            except ReadError as e:
+                unread.append(name)
+                say(f"  ❌ couldn't read its journal: {e}")
+                continue
+            for o in nfs:
+                say("  ⚠️  " + nfs_line(o))
+            if not nfs:
+                say("  no NFS drops")
+            found += len(nfs)
+            continue
+        f, st, bad = host_report(name, prefix, since, now, say)
+        found += f
+        stops[name] = st
+        if bad:
+            unread.append(name)
+    for a, b, t in same_moment(stops):
+        say(f"\n⚡ {a} and {b} both stopped suddenly at {fmt(t)}: a power cut (or something they share)"
+            " — not a software crash on either.")
+    if not only or only == "nas":
+        found += nas_now(say)
+    if unread:
+        return 2
+    return 1 if found else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

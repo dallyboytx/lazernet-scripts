@@ -26,6 +26,7 @@ Downloads|qbt-rescan|Recheck a qBittorrent torrent's files|qbt-rescan
 Downloads|media-healer-control.sh|The media-healer (fixes stuck imports on a timer): status, logs, run-once, list-checks|media-healer-control.sh status
 Downloads|track-integrity-check|Find truncated audio files (duration vs MusicBrainz)|track-integrity-check
 Health|lazernet-since|What happened since a time: reboots, failed jobs, media in/failed, healer, alerts DMed, waiting requests|lazernet-since tuesday
+Health|lazernet-why|Why core/model went down or lost the NAS: how each boot ended (power cut vs crash vs reboot), OOM/GPU/lockup/disk errors, NFS drops, crashed services|lazernet-why 2026-11-28
 Health|lazernet-snapshot|Whole-system state in one read (exit 0 ok, 1 warn, 2 critical); --json|lazernet-snapshot
 Health|lazernet-report|Long system report|lazernet-report
 Health|lazernet-fixnet.sh|Network diagnose + fix on core|lazernet-fixnet.sh

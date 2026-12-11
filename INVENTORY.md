@@ -21,7 +21,7 @@ Status: **done** = a command or timer covers it · **partial** = some of it · *
 | 7 | Search Soulseek for a specific album, outside the Lidarr queue | 3 | **done** | `slsk-search <query>` (12-11): album folders ranked (free slot, full album, FLAC/320, speed), `f N` tracklist, confirm, download to `Soulseek/<folder>/`; `--status`, `--reconnect`. Some artist names are blocked server-side; search the album title. |
 | 8 | Google Takeout: download the links, then restore into Immich | ~8 | **done (download)** | `takeout-fetch` (12-11): `links <file|->` saves them privately and fixes Firefox's wrong `i=`; each round resumes every part with checked HTTP ranges (never restarts over data, never saves a sign-in page, one download per part), deletes the cookie file; `--watch` runs a round per fresh cookie file and DMs progress; `status`, `verify`, `clean`. `takeout-fetch --help` is the runbook (Firefox + scp steps). Import/restore into Immich stays separate (immich-go / `~/takeout-restore.py`). |
 | 9 | "X is getting a VPN block", "split-tunnel the iPad" | 2 | **gap** | Needs a Flint script: **`vpn-bypass <device> on|off`** + docs. |
-| 10 | "Core/model/NAS went down — why?", "lost the NAS mount" | 3 | **partial** | watchdog + `lazernet-fixnet.sh` exist. Missing **`lazernet-why`**: last boot reason, OOM/kernel errors, mount drops, from the journal. |
+| 10 | "Core/model/NAS went down — why?", "lost the NAS mount" | 3 | **done** | `lazernet-why [core|model|nas] [since]` (12-11): per boot, clean vs sudden stop (+ errors in its last 10 min), core+model stopping together = power cut, kernel OOM/GPU/lockup/disk/MCE/panic/link, NFS outages as episodes (soft mounts log no OK), crashed/restart-looping services, NAS ports now. Reads model over ssh. NAS has no SSH (DSM → Terminal & SNMP) so its own logs aren't read. First run found: 11-28 21:24 power cut (both down 25h), model lost NAS 11-24 17:17→22:20. |
 | 11 | Docs/changelog updates, new features, plans | many | n/a | Building things is fine to do with AI. |
 
 ## Cleanup found while building this
@@ -41,10 +41,13 @@ Status: **done** = a command or timer covers it · **partial** = some of it · *
 - `/opt/lazernet/slskd/cleanup_soulseek.py` has the Lidarr API key hardcoded.
 - slskd keeps every search: 25,991 stored, `search.db` 615 MB.
 
+- core `logrotate.service` failed 2× (12-01): not looked at.
+- NAS SSH is off (port 22 refused from core and model): enable in DSM if NAS-side logs are wanted.
+
 ## Suggested order
 
 1. ~~`lazernet-since`~~ done 12-11.
 2. ~~`discord-dm`~~ done 12-11.
 3. ~~`media-failed`~~ done 12-11.
 4. ~~`plex-scan`~~, ~~`slsk-search`~~ done 12-11.
-5. ~~`music-import`~~, ~~`takeout-fetch`~~ done 12-11. `lazernet-why`, `vpn-bypass`: bigger, one at a time.
+5. ~~`music-import`~~, ~~`takeout-fetch`~~ done 12-11. ~~`lazernet-why`~~ done 12-11. `vpn-bypass`: needs the Flint.
