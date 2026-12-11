@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""media-failed — failed and stuck downloads in Sonarr, Radarr and Lidarr, one line per
+download (rows sharing a downloadId are one download), each with a suggested fix.
+
+    media-failed                 list them (read-only)
+    media-failed --fix           go through them: pick an action for each, review, confirm
+    media-failed --app lidarr    only one app (sonarr | radarr | lidarr)
+
+Kinds and the suggested action:
+    stale    its episode/movie/album already has files   → r  remove the queue row only
+    failed   the download failed / stalled / lost files  → b  blocklist it and search again
+    import   downloaded but won't import                 → s  skip (needs a look; reasons shown)
+    young    stalled but under a day old                 → s  skip (give it time)
+
+Actions:  b blocklist + search again · r remove the row (download and files left alone) ·
+          s skip · a use the suggestion for this and every remaining item · q stop choosing
+Nothing changes until you confirm the list at the end. Searches are batched: one search
+command per app for everything blocklisted (never one per album — a Lidarr jam trap).
+No force-import is offered: Lidarr's replaceExistingFiles wipes the whole release.
+Bindery (books) isn't covered yet: see arr-queue-status.
+
+Exit: 0 nothing failed · 1 failed items listed/left · 2 an app couldn't be read or a change failed."""
+
+import json
+import sys
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+
+APPS = {
+    "sonarr": ("http://localhost:8989", "v3", "/var/lib/sonarr/config.xml", "includeSeries=true&includeEpisode=true"),
+    "radarr": ("http://localhost:7878", "v3", "/var/lib/radarr/config.xml", "includeMovie=true"),
+    "lidarr": ("http://localhost:8686", "v1", "/var/lib/lidarr/config.xml", "includeArtist=true&includeAlbum=true"),
+}
+SEARCH = {"sonarr": ("EpisodeSearch", "episodeIds", "episodeId"),
+          "radarr": ("MoviesSearch", "movieIds", "movieId"),
+          "lidarr": ("AlbumSearch", "albumIds", "albumId")}
+YOUNG = timedelta(hours=24)
+SUGGEST = {"stale": "r", "failed": "b", "import": "s", "young": "s"}
+ACTION_WORDS = {"b": "blocklist + search", "r": "remove row", "s": "skip"}
+
+
+@dataclass
+class Item:
+    app: str
+    download_id: str
+    kind: str                     # stale | failed | import | young
+    name: str                     # what it is (series SxxEyy / movie / artist — album)
+    release: str                  # the release title
+    why: str
+    row_ids: list = field(default_factory=list)
+    search_ids: list = field(default_factory=list)   # episode/movie/album ids to search again
+
+    @property
+    def suggestion(self) -> str:
+        return SUGGEST[self.kind]
+
+
+# ── classification (pure) ───────────────────────────────────────────────────────
+def _added(row: dict) -> datetime | None:
+    try:
+        return datetime.fromisoformat(row["added"].replace("Z", "+00:00"))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def _name(app: str, row: dict) -> str:
+    if app == "sonarr":
+        s, e = row.get("series") or {}, row.get("episode") or {}
+        se = (f" S{e['seasonNumber']:02d}E{e['episodeNumber']:02d}"
+              if isinstance(e.get("seasonNumber"), int) and isinstance(e.get("episodeNumber"), int) else "")
+        return (s.get("title") or "?") + se
+    if app == "radarr":
+        m = row.get("movie") or {}
+        return f"{m.get('title', '?')} ({m.get('year', '?')})"
+    a, al = row.get("artist") or {}, row.get("album") or {}
+    if not al.get("title"):
+        return row.get("title") or "?"          # not matched to an album
+    return f"{a.get('artistName', '?')} — {al['title']}"
+
+
+def _has_files(app: str, row: dict) -> bool:
+    if app == "sonarr":
+        return bool(row.get("episodeHasFile"))
+    if app == "radarr":
+        return bool((row.get("movie") or {}).get("hasFile"))
+    want, have = row.get("trackFileCount") or 0, row.get("trackHasFileCount") or 0
+    return want > 0 and have >= want
+
+
+def _reasons(row: dict) -> str:
+    release = (row.get("title") or "").strip()
+    bits = [row.get("errorMessage") or ""]
+    for m in row.get("statusMessages") or []:
+        bits += [m.get("title", "")] + list(m.get("messages") or [])
+    seen, out = set(), []
+    for b in (x.strip() for x in bits):
+        if b and b != release and b not in seen and not b.lower().startswith("downloaded from user"):
+            seen.add(b)
+            out.append(b)
+    return " · ".join(out)[:200]
+
+
+def classify(app: str, row: dict, now: datetime) -> str | None:
+    """The row's kind, or None when it's healthy (downloading fine, queued, delayed)."""
+    status = row.get("status")
+    tstatus, tstate = row.get("trackedDownloadStatus"), row.get("trackedDownloadState")
+    err = (row.get("errorMessage") or "").lower()
+    trouble = (status in ("failed", "warning") or tstatus in ("warning", "error")
+               or tstate in ("importFailed", "importBlocked", "failedPending", "failed"))
+    if not trouble or tstate == "importPending":
+        return None
+    if _has_files(app, row):
+        return "stale"
+    if tstate in ("importFailed", "importBlocked"):
+        return "import"
+    if "stalled" in err:
+        added = _added(row)
+        return "young" if added and now - added < YOUNG else "failed"
+    return "failed"
+
+
+def group(app: str, rows: list[dict], now: datetime) -> list[Item]:
+    """Queue rows -> one Item per downloadId (the worst kind among its rows wins)."""
+    rank = {"failed": 0, "import": 1, "young": 2, "stale": 3}
+    items: dict[str, Item] = {}
+    names: dict[str, list] = {}
+    id_key = SEARCH[app][2]
+    for row in rows:
+        kind = classify(app, row, now)
+        if kind is None:
+            continue
+        did = row.get("downloadId") or f"row-{row.get('id')}"
+        it = items.get(did)
+        if it is None:
+            it = items[did] = Item(app, did, kind, _name(app, row), row.get("title") or "?", _reasons(row))
+        elif rank[kind] < rank[it.kind]:
+            it.kind = kind
+        it.row_ids.append(row["id"])
+        if _name(app, row) not in names.setdefault(did, []):
+            names[did].append(_name(app, row))
+        # One download can be mapped to several albums/episodes: only those still missing
+        # files are searched again (a complete album never is).
+        sid = row.get(id_key)
+        if sid and kind != "stale" and sid not in it.search_ids:
+            it.search_ids.append(sid)
+    for did, it in items.items():
+        n = len(names[did])
+        if app == "sonarr" and n > 1:     # a season pack: many episode rows
+            it.name = it.name.split(" S")[0] + f" ({n} episodes)"
+        elif n > 1:
+            it.name += f" (+{n - 1} more: {', '.join(x.split(' — ')[-1] for x in names[did][1:])})"
+    return sorted(items.values(), key=lambda i: (rank[i.kind], i.name.lower()))
+
+
+# ── API ─────────────────────────────────────────────────────────────────────────
+def _key(app: str) -> str:
+    key = ET.parse(APPS[app][2]).getroot().findtext("ApiKey")
+    if not key:
+        raise RuntimeError(f"no ApiKey in {APPS[app][2]}")
+    return key
+
+
+def call(app: str, method: str, path: str, body=None):
+    base, v, _, _ = APPS[app]
+    req = urllib.request.Request(f"{base}/api/{v}/{path}", method=method,
+                                 data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"X-Api-Key": _key(app), "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        raw = r.read()
+    return json.loads(raw) if raw.strip() else None
+
+
+def queue(app: str) -> list[dict]:
+    return call(app, "GET", f"queue?pageSize=2000&{APPS[app][3]}")["records"]
+
+
+def remove(app: str, row_ids: list, blocklist: bool, from_client: bool) -> None:
+    """Remove queue rows. Always skipRedownload: searching is done once, batched, after."""
+    q = (f"removeFromClient={str(from_client).lower()}&blocklist={str(blocklist).lower()}"
+         "&skipRedownload=true")
+    try:
+        call(app, "DELETE", f"queue/bulk?{q}", {"ids": row_ids})
+    except urllib.error.HTTPError as e:
+        if e.code not in (404, 405):
+            raise
+        for i, rid in enumerate(row_ids):   # no bulk endpoint: one row at a time
+            # removeFromClient on one row removes the shared download; the rest just go.
+            call(app, "DELETE", f"queue/{rid}?removeFromClient={str(from_client and i == 0).lower()}"
+                                f"&blocklist={str(blocklist and i == 0).lower()}&skipRedownload=true")
+
+
+def search(app: str, ids: list) -> None:
+    name, field_name, _ = SEARCH[app]
+    call(app, "POST", "command", {"name": name, field_name: ids})
+
+
+# ── terminal ────────────────────────────────────────────────────────────────────
+def line(i: int, it: Item) -> str:
+    return (f"[{i}] {it.app:6} {it.kind:6} {it.name}\n"
+            f"       {it.release}" + (f"\n       why: {it.why}" if it.why else "")
+            + f"\n       suggested: {it.suggestion} ({ACTION_WORDS[it.suggestion]})")
+
+
+def choose(items: list[Item], ask=input, say=print) -> dict[int, str]:
+    """Index -> action for every item; Enter takes the suggestion."""
+    chosen, auto = {}, False
+    for i, it in enumerate(items):
+        if auto:
+            chosen[i] = it.suggestion
+            continue
+        say("\n" + line(i + 1, it))
+        while True:
+            try:
+                a = (ask(f"  action [b/r/s, a=suggestions for the rest, q=stop] ({it.suggestion}): ")
+                     .strip().lower() or it.suggestion)
+            except EOFError:
+                a = "q"
+            if a in ("b", "r", "s", "a", "q"):
+                break
+            say("  b, r, s, a or q")
+        if a == "q":
+            break
+        if a == "a":
+            auto = True
+            a = it.suggestion
+        chosen[i] = a
+    return chosen
+
+
+def apply(items: list[Item], chosen: dict[int, str], say=print, remove_fn=remove, search_fn=search) -> int:
+    """Carry out the choices. Returns the number of failures."""
+    failures, to_search = 0, {}
+    for i, a in sorted(chosen.items()):
+        it = items[i]
+        if a == "s":
+            continue
+        try:
+            if a == "b":
+                remove_fn(it.app, it.row_ids, blocklist=True, from_client=True)
+                to_search.setdefault(it.app, []).extend(x for x in it.search_ids if x not in to_search.get(it.app, []))
+            else:
+                remove_fn(it.app, it.row_ids, blocklist=False, from_client=False)
+            say(f"  ✅ {ACTION_WORDS[a]}: {it.name}")
+        except Exception as e:
+            failures += 1
+            say(f"  ❌ {it.name}: {type(e).__name__}: {e}")
+    for app, ids in to_search.items():
+        if not ids:
+            continue
+        try:
+            search_fn(app, ids)
+            say(f"  🔎 {app}: one search started for {len(ids)} item(s)")
+        except Exception as e:
+            failures += 1
+            say(f"  ❌ {app} search: {type(e).__name__}: {e}")
+    return failures
+
+
+def main(argv: list[str]) -> int:
+    if "-h" in argv or "--help" in argv:
+        print(__doc__)
+        return 0
+    apps = list(APPS)
+    if "--app" in argv:
+        i = argv.index("--app")
+        if i + 1 >= len(argv) or argv[i + 1] not in APPS:
+            print("--app takes sonarr, radarr or lidarr", file=sys.stderr)
+            return 2
+        apps = [argv[i + 1]]
+    now = datetime.now(timezone.utc)
+    items, unreadable = [], []
+    for app in apps:
+        try:
+            items += group(app, queue(app), now)
+        except Exception as e:
+            unreadable.append(app)
+            print(f"⚠️  couldn't read {app}: {type(e).__name__}: {e}")
+    if not items:
+        print("No failed or stuck downloads." + (" (but see the warnings above)" if unreadable else ""))
+        return 2 if unreadable else 0
+    if "--fix" not in argv:
+        for i, it in enumerate(items, 1):
+            print(line(i, it))
+        print(f"\n{len(items)} download(s). Run `media-failed --fix` to act on them.")
+        return 2 if unreadable else 1
+    chosen = choose(items)
+    acting = {i: a for i, a in chosen.items() if a != "s"}
+    if not acting:
+        print("\nNothing to do.")
+        return 1
+    print("\nAbout to:")
+    for i, a in sorted(acting.items()):
+        print(f"  {ACTION_WORDS[a]:18} {items[i].app:6} {items[i].name}")
+    try:
+        ok = input("Go ahead? [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        ok = False
+    if not ok:
+        print("Nothing changed.")
+        return 1
+    failures = apply(items, acting)
+    if any(items[i].app == "lidarr" for i in acting):
+        print("Note: Lidarr reads only a window of SABnzbd history, so clearing rows can surface"
+              " older failed ones. Run media-failed again until it's clean.")
+    return 2 if failures or unreadable else (1 if len(acting) < len(items) else 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
