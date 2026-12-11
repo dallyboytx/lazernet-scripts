@@ -20,7 +20,7 @@ Status: **done** = a command or timer covers it · **partial** = some of it · *
 | 6 | Plex rescan / "read the Plex token" | 3 | **done** | `plex-scan` (12-11): `plex-scan tv the agency`, `plex-scan music`, `plex-scan <path>`, `--wait`. Token is PLEX_TOKEN from secrets.env (Preferences.xml is plex-only and not needed). |
 | 7 | Search Soulseek for a specific album, outside the Lidarr queue | 3 | **done** | `slsk-search <query>` (12-11): album folders ranked (free slot, full album, FLAC/320, speed), `f N` tracklist, confirm, download to `Soulseek/<folder>/`; `--status`, `--reconnect`. Some artist names are blocked server-side; search the album title. |
 | 8 | Google Takeout: download the links, then restore into Immich | ~8 | **done (download)** | `takeout-fetch` (12-11): `links <file|->` saves them privately and fixes Firefox's wrong `i=`; each round resumes every part with checked HTTP ranges (never restarts over data, never saves a sign-in page, one download per part), deletes the cookie file; `--watch` runs a round per fresh cookie file and DMs progress; `status`, `verify`, `clean`. `takeout-fetch --help` is the runbook (Firefox + scp steps). Import/restore into Immich stays separate (immich-go / `~/takeout-restore.py`). |
-| 9 | "X is getting a VPN block", "split-tunnel the iPad" | 2 | **gap** | Needs a Flint script: **`vpn-bypass <device> on|off`** + docs. |
+| 9 | "X is getting a VPN block", "split-tunnel the iPad" | 2 | **done** | `vpn-bypass [devices | <device> on|off|check]` (12-11): runs on core, ssh root@flint. Adds/removes the MAC in route_policy rule "TVs - No VPN" (uci, committed, daily backup) and the live ipset `tv_novpn` (no VPN restart), resets that device's connections; warns if the rule is after "Primary Tunnel"; `check` counts its connections out via VPN (10.5.0.2) vs WAN. |
 | 10 | "Core/model/NAS went down — why?", "lost the NAS mount" | 3 | **done** | `lazernet-why [core|model|nas] [since]` (12-11): per boot, clean vs sudden stop (+ errors in its last 10 min), core+model stopping together = power cut, kernel OOM/GPU/lockup/disk/MCE/panic/link, NFS outages as episodes (soft mounts log no OK), crashed/restart-looping services, NAS ports now. Reads model over ssh. NAS has no SSH (DSM → Terminal & SNMP) so its own logs aren't read. First run found: 11-28 21:24 power cut (both down 25h), model lost NAS 11-24 17:17→22:20. |
 | 11 | Docs/changelog updates, new features, plans | many | n/a | Building things is fine to do with AI. |
 
@@ -50,4 +50,4 @@ Status: **done** = a command or timer covers it · **partial** = some of it · *
 2. ~~`discord-dm`~~ done 12-11.
 3. ~~`media-failed`~~ done 12-11.
 4. ~~`plex-scan`~~, ~~`slsk-search`~~ done 12-11.
-5. ~~`music-import`~~, ~~`takeout-fetch`~~ done 12-11. ~~`lazernet-why`~~ done 12-11. `vpn-bypass`: needs the Flint.
+5. ~~`music-import`~~, ~~`takeout-fetch`~~ done 12-11. ~~`lazernet-why`~~, ~~`vpn-bypass`~~ done 12-11. Every gap on this list now has a command.

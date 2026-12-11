@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""vpn-bypass — let a device skip the NordLynx VPN on the Flint (or put it back on it).
+
+    vpn-bypass                         devices that skip the VPN now, and a rule-order check
+    vpn-bypass devices [word]          every device the router knows, and whether it skips the VPN
+    vpn-bypass ipad on                 this device skips the VPN (asks first; -y to not ask)
+    vpn-bypass ipad off                back through the VPN
+    vpn-bypass ipad check              where its recent connections actually go out: VPN or WAN
+
+A device is a word from its name (DHCP hostname), its IP, or its MAC.
+
+Why: everything on the LAN goes out through NordLynx (wgclient1) except devices in the Flint
+route-policy rule "TVs - No VPN" (ipset tv_novpn). Streaming apps block VPN addresses
+("HBO Max: VPN detected"), so those devices go out the normal WAN instead.
+
+What on/off does on the router (root@192.168.1.1, over ssh):
+  * backs up /etc/config/route_policy once a day (route_policy.bak-YYYY-MM-DD)
+  * adds/removes the MAC in that rule's from_mac list and commits (survives reboots)
+  * adds/removes it in the live ipset, so it takes effect now without restarting the VPN
+    for the whole LAN, and clears the device's open connections so they reconnect the new way
+Watch out: the rule must come BEFORE "Primary Tunnel" (GL UI edits can reshuffle them), and
+phones/tablets with "private Wi-Fi address" have their own MAC per network: use the one the
+router sees (vpn-bypass devices).
+Exit: 0 ok · 1 nothing done / not found / ambiguous · 2 the router couldn't be read or a change failed.
+"""
+import re
+import subprocess
+import sys
+from datetime import date
+
+ROUTER = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "LogLevel=ERROR", "root@192.168.1.1"]
+SET = "tv_novpn"
+MAC_RE = re.compile(r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
+IP_RE = re.compile(r"^192\.168\.\d{1,3}\.\d{1,3}$")
+
+
+class RouterError(Exception):
+    pass
+
+
+def router(script: str, runner=subprocess.run, timeout=30) -> str:
+    try:
+        r = runner(ROUTER + ["sh", "-s"], input=script, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RouterError(f"can't reach the router: {e}")
+    if r.returncode != 0:
+        raise RouterError((r.stderr or r.stdout).strip()[:300] or f"exit {r.returncode}")
+    return r.stdout
+
+
+READ = f"""
+echo '@@uci'; uci show route_policy
+echo '@@leases'; cat /tmp/dhcp.leases
+echo '@@static'; uci show dhcp | grep -E '@host\\[[0-9]+\\]\\.(name|mac|ip)='
+echo '@@ipset'; ipset list {SET} | sed -n '/Members:/,$p' | tail -n +2
+echo '@@vpnip'; ip -4 -o addr show wgclient1 2>/dev/null | awk '{{print $4}}' | cut -d/ -f1
+echo '@@wanip'; ubus call network.interface.wan status 2>/dev/null | sed -n '/"ipv4-address"/,/]/p' | grep -o '"address": "[^"]*"' | head -1 | cut -d'"' -f4
+"""
+
+
+# ── parsing (pure) ──────────────────────────────────────────────────────────────
+def sections(text: str) -> dict:
+    out, cur = {}, None
+    for line in text.splitlines():
+        if line.startswith("@@"):
+            cur = line[2:].strip()
+            out[cur] = []
+        elif cur:
+            out[cur].append(line)
+    return out
+
+
+def parse_rules(uci_lines: list[str]) -> list[dict]:
+    """route_policy.@rule[N] sections in uci order (that's evaluation order)."""
+    rules = {}
+    for line in uci_lines:
+        m = re.match(r"route_policy\.@rule\[(\d+)\](?:\.(\w+))?=(.*)$", line.strip())
+        if not m:
+            continue
+        i, key, val = int(m.group(1)), m.group(2), m.group(3)
+        r = rules.setdefault(i, {"idx": i})
+        if key == "from_mac":
+            r[key] = [v.lower() for v in re.findall(r"'([^']*)'", val)]
+        elif key:
+            r[key] = val.strip("'")
+    return [rules[i] for i in sorted(rules)]
+
+
+def bypass_rule(rules):
+    for r in rules:
+        if r.get("from") == SET and r.get("via") == "novpn":
+            return r
+    return None
+
+
+def order_ok(rules) -> bool | None:
+    """Bypass rule evaluated before the catch-all VPN rule?"""
+    b = bypass_rule(rules)
+    vpn = [r for r in rules if r.get("via", "").startswith("wgclient") and not r.get("from")]
+    if not b or not vpn:
+        return None
+    return b["idx"] < vpn[0]["idx"]
+
+
+def parse_devices(lease_lines, static_lines) -> dict:
+    """mac → {mac, ip, name}. Static entries (named in the router) win over lease hostnames."""
+    devs = {}
+    for line in lease_lines:
+        p = line.split()
+        if len(p) >= 4 and MAC_RE.match(p[1].lower()):
+            devs[p[1].lower()] = {"mac": p[1].lower(), "ip": p[2], "name": "" if p[3] == "*" else p[3]}
+    static = {}
+    for line in static_lines:
+        m = re.match(r"dhcp\.@host\[(\d+)\]\.(name|mac|ip)='?([^']*)'?$", line.strip())
+        if m:
+            static.setdefault(m.group(1), {})[m.group(2)] = m.group(3)
+    for h in static.values():
+        for mac in (h.get("mac") or "").lower().split():
+            if MAC_RE.match(mac):
+                d = devs.setdefault(mac, {"mac": mac, "ip": h.get("ip", ""), "name": ""})
+                d["name"] = h.get("name") or d["name"]
+                d["ip"] = d["ip"] or h.get("ip", "")
+    return devs
+
+
+def resolve(word: str, devs: dict) -> list[dict]:
+    w = word.lower()
+    if MAC_RE.match(w):
+        return [devs.get(w, {"mac": w, "ip": "", "name": ""})]
+    if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", w):
+        return [d for d in devs.values() if d["ip"] == w]
+    exact = [d for d in devs.values() if d["name"].lower() == w]
+    return exact or [d for d in devs.values() if w in d["name"].lower()]
+
+
+def label(d) -> str:
+    return f"{d['name'] or '(no name)'}  {d['ip'] or '-'}  {d['mac']}"
+
+
+def exits(conntrack_lines, vpn_ip, wan_ip) -> dict:
+    """Count connections by where the reply came back to: vpn, wan, or other."""
+    out = {"vpn": 0, "wan": 0, "other": 0}
+    for line in conntrack_lines:
+        dsts = re.findall(r"\bdst=(\S+)", line)
+        if len(dsts) < 2 or dsts[0].startswith("192.168."):
+            continue
+        reply = dsts[1]
+        out["vpn" if reply == vpn_ip else "wan" if reply == wan_ip else "other"] += 1
+    return out
+
+
+def change_script(rule_idx: int, mac: str, ip: str, on: bool, today: str) -> str:
+    assert MAC_RE.match(mac) and (not ip or IP_RE.match(ip))
+    op, ipset_op = ("add_list", "add") if on else ("del_list", "del")
+    clear = f"conntrack -D -s {ip} >/dev/null 2>&1 || true" if ip else "true"
+    return f"""set -e
+[ -f /etc/config/route_policy.bak-{today} ] || cp /etc/config/route_policy /etc/config/route_policy.bak-{today}
+uci {op} route_policy.@rule[{rule_idx}].from_mac='{mac}'
+uci commit route_policy
+ipset {ipset_op} -exist {SET} {mac}
+{clear}
+echo '@@uci'; uci -q get route_policy.@rule[{rule_idx}].from_mac || true
+echo '@@test'; ipset test {SET} {mac} >/dev/null 2>&1 && echo in || echo out
+"""
+
+
+# ── commands ────────────────────────────────────────────────────────────────────
+def state(runner=subprocess.run):
+    s = sections(router(READ, runner))
+    rules = parse_rules(s.get("uci", []))
+    return {"rules": rules, "rule": bypass_rule(rules), "order": order_ok(rules),
+            "devs": parse_devices(s.get("leases", []), s.get("static", [])),
+            "live": {m.strip().lower() for m in s.get("ipset", []) if m.strip()},
+            "vpn_ip": (s.get("vpnip") or [""])[0].strip(), "wan_ip": (s.get("wanip") or [""])[0].strip()}
+
+
+def show(st, say, word=None, all_devs=False):
+    r = st["rule"]
+    if not r:
+        say(f"⚠️  No bypass rule (via novpn, ipset {SET}) found in route_policy.")
+        return 2
+    saved = set(r.get("from_mac", []))
+    if all_devs:
+        devs = sorted(st["devs"].values(), key=lambda d: (d["name"] == "", d["name"].lower()))
+        if word:
+            devs = resolve(word, st["devs"])
+        for d in devs:
+            say(f"  {'skips VPN' if d['mac'] in saved else '   VPN   '}  {label(d)}")
+        return 0
+    say(f"Skipping the VPN (rule “{r.get('name', '?')}”):")
+    for mac in sorted(saved, key=lambda m: st["devs"].get(m, {}).get("name", "~").lower()):
+        d = st["devs"].get(mac, {"mac": mac, "ip": "", "name": ""})
+        off = "" if d["ip"] else "   (not on the network now)"
+        live = "" if mac in st["live"] else "   ⚠️ saved but not live"
+        say(f"  {label(d)}{off}{live}")
+    for mac in st["live"] - saved:
+        say(f"  ⚠️ {mac} is live but not saved: it'll go back on the VPN at the next reboot")
+    if st["order"] is False:
+        say("⚠️  The bypass rule comes AFTER “Primary Tunnel”, so it does nothing: those devices use the VPN.\n"
+            "   Fix on the router: uci reorder route_policy.@rule[%d]=0 && uci commit route_policy && "
+            "/etc/init.d/vpn-client restart" % r["idx"])
+        return 1
+    return 0
+
+
+def pick(word, st, say):
+    hits = resolve(word, st["devs"])
+    if not hits:
+        say(f"No device matching “{word}”. See: vpn-bypass devices")
+        return None
+    if len(hits) > 1:
+        say(f"“{word}” matches {len(hits)} devices; use a longer name, the IP or the MAC:")
+        for d in hits:
+            say("  " + label(d))
+        return None
+    return hits[0]
+
+
+def change(word, on, st, say, ask, yes, runner=subprocess.run, today=None):
+    d = pick(word, st, say)
+    if not d:
+        return 1
+    r = st["rule"]
+    if not r:
+        say(f"No bypass rule (ipset {SET}) on the router.")
+        return 2
+    saved = d["mac"] in r.get("from_mac", [])
+    if saved == on and (d["mac"] in st["live"]) == on:
+        say(f"{label(d)} already {'skips' if on else 'uses'} the VPN.")
+        return 0
+    verb = "skip the VPN (go out the normal WAN)" if on else "go back through the VPN"
+    if not yes:
+        try:
+            a = ask(f"{label(d)}: {verb}? [y/N] ").strip().lower()
+        except EOFError:
+            a = ""
+        if a not in ("y", "yes"):
+            say("Nothing changed.")
+            return 1
+    out = sections(router(change_script(r["idx"], d["mac"], d["ip"] if IP_RE.match(d["ip"] or "") else "",
+                                        on, today or date.today().isoformat()), runner))
+    saved_now = d["mac"] in [m.lower() for m in " ".join(out.get("uci", [])).split()]
+    live_now = (out.get("test") or [""])[0].strip() == "in"
+    if saved_now == on and live_now == on:
+        say(f"✅ {d['name'] or d['mac']} now {'skips' if on else 'uses'} the VPN (saved and live)."
+            + (" Its open connections were reset." if d["ip"] else ""))
+        if on and st["order"] is False:
+            say("⚠️  But the bypass rule is after “Primary Tunnel”: run vpn-bypass to see the fix.")
+        return 0
+    say(f"❌ Router says: saved={'yes' if saved_now else 'no'}, live={'yes' if live_now else 'no'}. Check by hand.")
+    return 2
+
+
+def check(word, st, say, runner=subprocess.run):
+    d = pick(word, st, say)
+    if not d:
+        return 1
+    if not IP_RE.match(d["ip"] or ""):
+        say(f"{label(d)} has no address now, so there's nothing to check.")
+        return 1
+    lines = router(f"conntrack -L -s {d['ip']} 2>/dev/null || true", runner).splitlines()
+    e = exits(lines, st["vpn_ip"], st["wan_ip"])
+    expect = "WAN" if d["mac"] in (st["rule"] or {}).get("from_mac", []) else "VPN"
+    say(f"{label(d)} — should go out: {expect}")
+    say(f"  recent connections out through the VPN ({st['vpn_ip'] or '?'}): {e['vpn']}")
+    say(f"  recent connections out the normal WAN ({st['wan_ip'] or '?'}): {e['wan']}")
+    if e["other"]:
+        say(f"  other: {e['other']}")
+    if not (e["vpn"] or e["wan"]):
+        say("  no outside connections right now: open an app on it and run this again")
+        return 1
+    wrong = e["vpn"] if expect == "WAN" else e["wan"]
+    if wrong:
+        say(f"  ⚠️  {wrong} going the wrong way" + (" — old connections? they clear in a few minutes" if expect == "WAN" else ""))
+        return 1
+    say("  ✅ as expected")
+    return 0
+
+
+def main(argv, say=print, ask=input, runner=subprocess.run):
+    if argv and argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    yes = "-y" in argv
+    args = [a for a in argv if a != "-y"]
+    try:
+        st = state(runner)
+        if not args:
+            return show(st, say)
+        if args[0] == "devices":
+            return show(st, say, args[1] if len(args) > 1 else None, all_devs=True)
+        if len(args) == 2 and args[1] in ("on", "off"):
+            return change(args[0], args[1] == "on", st, say, ask, yes, runner)
+        if len(args) == 2 and args[1] == "check":
+            return check(args[0], st, say, runner)
+        say("Usage: vpn-bypass [devices [word] | <device> on|off|check]   (--help for more)")
+        return 1
+    except RouterError as e:
+        say(f"vpn-bypass: {e}")
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
