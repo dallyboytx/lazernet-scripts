@@ -17,7 +17,7 @@ Status: **done** = a command or timer covers it · **partial** = some of it · *
 | 3b | "Things half-download or get stuck and I never hear about it" | (12-11) | **done** | `media-failed-watch.timer` (user timer, every 30 min): one DM per new failed/import-blocked/no-progress-6h download (names who is waiting on it), a daily 9am reminder of anything open >24h, one DM if an app can't be read. Root cause it fixes: media-healer alerts once per *check*, so after the first blocked import (GoT, 381h ago) every later one was silent. Units in `systemd/`, symlinked into `~/.config/systemd/user`. |
 | 4 | "Message Nick to resend…", "send Nick a message" | 3 | **done** | `discord-dm <name> [text]` (12-11): people.json names, asks before sending, mirrored to their log thread. |
 | 5 | Import a folder of music I downloaded (Hold Steady live shows, b-sides) and name/date it | ~5 | **gap** | Done by hand every time. Need **`music-import <dir>`**: match to artist, tag live albums with dates, move into Records, rescan. |
-| 6 | Plex rescan / "read the Plex token" | 3 | **gap** | Need **`plex-scan [music|tv|movies]`** (reads the token itself). |
+| 6 | Plex rescan / "read the Plex token" | 3 | **done** | `plex-scan` (12-11): `plex-scan tv the agency`, `plex-scan music`, `plex-scan <path>`, `--wait`. Token is PLEX_TOKEN from secrets.env (Preferences.xml is plex-only and not needed). |
 | 7 | Search Soulseek for a specific album, outside the Lidarr queue | 3 | **gap** | Need **`slsk-search <query>`** with a pick list (slskd API). |
 | 8 | Google Takeout: download the links, then restore into Immich | ~8 | **partial** | `immich-go` imports. Download step was painful each time (cookies, URLs). Need **`takeout-fetch <cookies> <urls…>`** + a written runbook. |
 | 9 | "X is getting a VPN block", "split-tunnel the iPad" | 2 | **gap** | Needs a Flint script: **`vpn-bypass <device> on|off`** + docs. |
@@ -42,5 +42,5 @@ Status: **done** = a command or timer covers it · **partial** = some of it · *
 1. ~~`lazernet-since`~~ done 12-11.
 2. ~~`discord-dm`~~ done 12-11.
 3. ~~`media-failed`~~ done 12-11.
-4. `plex-scan`, `slsk-search`: small.
+4. ~~`plex-scan`~~ done 12-11. `slsk-search`: small.
 5. `music-import`, `takeout-fetch`, `lazernet-why`, `vpn-bypass`: bigger, one at a time.

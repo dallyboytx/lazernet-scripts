@@ -12,6 +12,7 @@ Media|media-get|Request TV/movies/books/music, same as DMing lazernetbot (intera
 Media|media-get track <artist>|Music: pick the artist in Lidarr, then a tracking level|media-get track spoon
 Media|media-get get record <artist>|Music: top hit, everything monitored, search now|media-get get record lucero
 Media|torrent|Search public trackers and add a pick straight to qBittorrent (or a magnet/.torrent)|torrent big buck bunny
+Media|plex-scan|Rescan Plex: a library, one show/artist folder, or a path (--wait)|plex-scan tv the agency
 Media|bandcamp-dl|Download a Bandcamp album you own|bandcamp-dl <url>
 Media|yt-dlp|Download video/audio from YouTube and most sites|yt-dlp -x <url>
 Downloads|media-status|What's coming: bot requests waiting + the whole download queue (-r / -q)|media-status
