@@ -12,6 +12,7 @@ Media|media-get|Request TV/movies/books/music, same as DMing lazernetbot (intera
 Media|media-get track <artist>|Music: pick the artist in Lidarr, then a tracking level|media-get track spoon
 Media|media-get get record <artist>|Music: top hit, everything monitored, search now|media-get get record lucero
 Media|torrent|Search public trackers and add a pick straight to qBittorrent (or a magnet/.torrent)|torrent big buck bunny
+Media|music-import|File a downloaded folder (live shows, bootlegs, b-sides) into Records: names, tags, Plex rescan, Live tag (asks first; --dry-run)|music-import ~/Downloads/ths2006-04-29
 Media|plex-scan|Rescan Plex: a library, one show/artist folder, or a path (--wait)|plex-scan tv the agency
 Media|slsk-search|Search Soulseek, pick an album folder, download it (--flac, --status, --reconnect)|slsk-search separation sunday
 Media|bandcamp-dl|Download a Bandcamp album you own|bandcamp-dl <url>

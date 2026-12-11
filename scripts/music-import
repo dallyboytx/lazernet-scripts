@@ -1,0 +1,527 @@
+#!/usr/bin/python3
+"""music-import — file a downloaded folder of music (live shows, bootlegs, b-sides) into
+Records, named and tagged the way Plex expects, then rescan Plex.
+
+    music-import <folder>                     one album, or a folder of albums (e.g. 30 shows)
+    music-import <folder> --artist "The Hold Steady"
+    music-import <folder> --album "B-Sides" --date 2004
+    music-import <folder> --live | --studio   override the guess
+    music-import <folder> --move              remove the source after a verified copy (default: copy)
+    music-import <folder> -y                  don't ask (uses the guesses)
+    music-import <folder> --dry-run           show the plan only
+
+What it does, per album:
+    Records/<Artist>/<Album>/NN - Title.ext     (disc folders kept: <Album>/Disc 1/…)
+    live shows (a full date in the folder name, or live/SBD/AUD words) are named
+    "YYYY-MM-DD Venue, City"; studio/other keep their name.
+    tags: album, albumartist, artist (only if missing), title, tracknumber N/T, discnumber,
+    date. Cover images come along. Files are made world-readable (Plex skips 600 files).
+    Then Plex rescans the folders, and live albums are marked Live in Plex with their
+    titles locked (so Plex can't rename them to some official release).
+
+At the plan: y = go · e = edit artist · e N = edit album N (name, date, live) · n = stop.
+Artist names are matched to existing Records/Audio folders (case, "The", & vs and).
+Exit: 0 imported · 1 nothing done · 2 an error (a copy, a tag, or Plex).
+"""
+import os
+import re
+import shutil
+import subprocess
+import sys
+import unicodedata
+from dataclasses import dataclass, field
+from pathlib import Path
+
+RECORDS = Path(os.environ.get("MUSIC_RECORDS", "/home/dallas/Media/Records"))
+AUDIO = Path(os.environ.get("MUSIC_AUDIO", "/home/dallas/Media/Audio"))
+PLEX_SCAN = Path(__file__).resolve().parent / "plex-scan"
+MUSIC_SECTION = "2"
+AUDIO_EXT = {".mp3", ".flac", ".m4a", ".ogg", ".opus", ".wav", ".aac", ".aiff", ".ape", ".wv"}
+ART_EXT = {".jpg", ".jpeg", ".png"}
+DISC_RE = re.compile(r"^(cd|disc|disk)[\s_-]*(\d+)\b", re.I)
+LIVE_WORDS = re.compile(r"\b(live|concert|sbd|aud|bootleg|soundboard|matrix|fm broadcast)\b", re.I)
+JUNK = re.compile(r"\[[^\]]*\]|\((?:flac|mp3|\d{3}\s*k?b?p?s?|v0|16bit|24bit|sbd|aud|web|cd)[^)]*\)|"
+                  r"\b(flac|mp3|320|v0|16bit|24bit|24-96|sbd|aud|shnf|etree|web)\b", re.I)
+
+
+# ── names ───────────────────────────────────────────────────────────────────────
+def norm(name: str) -> str:
+    s = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
+    s = s.replace("&", " and ")
+    s = re.sub(r"^the\s+", "", s.strip())
+    return re.sub(r"[^a-z0-9]+", "", s)
+
+
+def match_artist(name: str, known: list[str]) -> str:
+    """The existing folder spelling for this artist, else the name as given."""
+    n = norm(name)
+    for k in known:
+        if norm(k) == n:
+            return k
+    return name.strip()
+
+
+def known_artists() -> list[str]:
+    out = []
+    for root in (RECORDS, AUDIO):
+        try:
+            out += sorted(p.name for p in root.iterdir() if p.is_dir())
+        except OSError:
+            pass
+    return out
+
+
+def safe(name: str) -> str:
+    """Usable as a folder/file name; ':' and '/' become ' -'."""
+    s = re.sub(r"\s*[/\\:]\s*", " - ", name)
+    s = re.sub(r'[<>"|?*\x00-\x1f]', "", s)
+    return re.sub(r"\s+", " ", s).strip(" .") or "Untitled"
+
+
+# ── dates and folder names ──────────────────────────────────────────────────────
+def _ok(y, m, d):
+    return 1900 <= y <= 2100 and 1 <= m <= 12 and 1 <= d <= 31
+
+
+def parse_date(text: str) -> tuple[str | None, str]:
+    """(date, text with the date removed). Full dates beat a bare year.
+    Handles 2006-04-29, 2006.04.29, ths2006-04-29, 20060429, 4-29-06 / 04.29.2006 (US order)."""
+    pats = [
+        (r"(?<!\d)(\d{4})[-._ ](\d{1,2})[-._ ](\d{1,2})(?!\d)", "ymd"),
+        (r"(?<!\d)(\d{1,2})[-._](\d{1,2})[-._](\d{4})(?!\d)", "mdy"),
+        (r"(?<!\d)(\d{1,2})[-._](\d{1,2})[-._](\d{2})(?!\d)", "mdy2"),
+        (r"(?<!\d)(\d{4})(\d{2})(\d{2})(?!\d)", "ymd"),
+    ]
+    for pat, kind in pats:
+        for m in re.finditer(pat, text):
+            a, b, c = (int(x) for x in m.groups())
+            if kind == "ymd":
+                y, mo, d = a, b, c
+            elif kind == "mdy":
+                mo, d, y = a, b, c
+            else:
+                mo, d, y = a, b, (1900 + c if c > 30 else 2000 + c)
+            if _ok(y, mo, d):
+                return f"{y:04d}-{mo:02d}-{d:02d}", text[:m.start()] + " " + text[m.end():]
+    m = re.search(r"(?<!\d)(19[5-9]\d|20[0-4]\d)(?!\d)", text)
+    if m:
+        return m.group(1), text[:m.start()] + " " + text[m.end():]
+    return None, text
+
+
+def clean_rest(text: str, artist: str) -> str:
+    """Folder name minus artist, quality junk, empty brackets and stray separators."""
+    s = JUNK.sub(" ", text)
+    for a in (artist, re.sub(r"^the\s+", "", artist, flags=re.I)):
+        if a:
+            s = re.sub(re.escape(a), " ", s, flags=re.I)
+    s = re.sub(r"\(\s*\)|\[\s*\]", " ", s)
+    s = re.sub(r"[_]+", " ", s)
+    s = re.sub(r"\s*-\s*-\s*", " - ", s)
+    s = re.sub(r"\s+", " ", s).strip(" -–—.,")
+    return s.strip(" -–—.,")
+
+
+def guess_album(folder: str, artist: str, tag_album: str | None, force_live: bool | None):
+    """(album name, date or None, live?)."""
+    folder = re.sub(r"(?<![A-Za-z])[a-z]{2,5}(?=(19|20)\d\d[-._]?\d\d)", "", folder)   # etree "ths2006-…"
+    date, rest = parse_date(folder)
+    live = bool(LIVE_WORDS.search(folder)) or bool(date and len(date) == 10)
+    if force_live is not None:
+        live = force_live
+    if live:
+        venue = clean_rest(LIVE_WORDS.sub(" ", rest), artist)
+        venue = re.sub(r"\s+-\s+", ", ", venue)          # "Venue - City, ST" → "Venue, City, ST"
+        name = " ".join(x for x in (date, venue) if x) or (tag_album or folder)
+        return safe(name), date, True
+    name = tag_album or clean_rest(rest, artist) or folder
+    if not date:
+        tdate, _ = parse_date(name)
+        date = tdate
+    return safe(name), date, False
+
+
+def clean_title(filename: str, artist: str) -> str:
+    s = Path(filename).stem.replace("_", " ")
+    s = re.sub(r"^\s*(\d+[-.])?\d{1,3}[\s._-]+", "", s)          # "01 - ", "1-01 ", "d1t03 " below
+    s = re.sub(r"^d\d+t\d+[\s._-]*", "", s, flags=re.I)
+    for a in (artist, re.sub(r"^the\s+", "", artist, flags=re.I)):
+        s = re.sub(r"^" + re.escape(a) + r"\s*[-–_]\s*", "", s, flags=re.I)
+    s = re.sub(r"^\s*\d{1,3}[\s._-]+", "", s)
+    s = s.replace("_", " ")
+    return re.sub(r"\s+", " ", s).strip(" -.") or Path(filename).stem
+
+
+def track_no(filename: str) -> int | None:
+    stem = Path(filename).stem
+    m = re.match(r"^\s*d\d+t(\d+)", stem, re.I) or re.match(r"^\s*(?:\d+[-.])?(\d{1,3})(?!\d)", stem)
+    return int(m.group(1)) if m else None
+
+
+# ── finding albums ──────────────────────────────────────────────────────────────
+@dataclass
+class Album:
+    src: Path
+    discs: list                          # [(disc label or None, [Path, …])]
+    art: list = field(default_factory=list)
+    name: str = ""
+    date: str | None = None
+    live: bool = False
+
+
+def _audio(d: Path) -> list[Path]:
+    return sorted(p for p in d.iterdir() if p.is_file() and p.suffix.lower() in AUDIO_EXT)
+
+
+def _art(d: Path) -> list[Path]:
+    return sorted(p for p in d.iterdir() if p.is_file() and p.suffix.lower() in ART_EXT)
+
+
+def _album_at(d: Path) -> Album | None:
+    """d holds audio directly, or disc folders (CD1, Disc 2) of audio, or both."""
+    discs = []
+    top = _audio(d)
+    subs = sorted(p for p in d.iterdir() if p.is_dir())
+    disc_subs = [s for s in subs if DISC_RE.match(s.name) and _audio(s)]
+    if top:
+        discs.append((None, top))
+    for s in disc_subs:
+        discs.append((f"Disc {int(DISC_RE.match(s.name).group(2))}", _audio(s)))
+    if not discs:
+        return None
+    art = _art(d) + [a for s in disc_subs for a in _art(s)]
+    return Album(src=d, discs=discs, art=art)
+
+
+def find_albums(root: Path) -> list[Album]:
+    """The folder itself as one album, else each subfolder (one level, or two for an
+    artist/album layout) that holds an album."""
+    a = _album_at(root)
+    if a:
+        return [a]
+    out = []
+    for s in sorted(p for p in root.iterdir() if p.is_dir()):
+        a = _album_at(s)
+        if a:
+            out.append(a)
+        else:
+            out += [x for x in (_album_at(t) for t in sorted(p for p in s.iterdir() if p.is_dir())) if x]
+    return out
+
+
+# ── tags ────────────────────────────────────────────────────────────────────────
+def read_tags(path: Path) -> dict:
+    try:
+        import mutagen
+        m = mutagen.File(str(path), easy=True)
+    except Exception:
+        return {}
+    if not m or not m.tags:
+        return {}
+    return {k: (v[0] if isinstance(v, list) and v else v) for k, v in m.items()}
+
+
+def write_tags(path: Path, tags: dict) -> None:
+    import mutagen
+    m = mutagen.File(str(path), easy=True)
+    if m is None:
+        raise ValueError("not a file mutagen can tag")
+    if m.tags is None:
+        m.add_tags()
+    for k, v in tags.items():
+        try:
+            m[k] = [str(v)]
+        except (KeyError, ValueError):
+            pass                         # this format has no such easy key
+    m.save()
+
+
+def majority(values):
+    vals = [v for v in values if v]
+    return max(set(vals), key=vals.count) if vals else None
+
+
+# ── plan ────────────────────────────────────────────────────────────────────────
+def guess_artist(albums: list[Album], root: Path, tags_of) -> str | None:
+    tags = [tags_of(f) for a in albums for _, fs in a.discs for f in fs[:3]]
+    return majority([t.get("albumartist") for t in tags]) or majority([t.get("artist") for t in tags])
+
+
+def plan_tracks(album: Album, artist: str, tags_of) -> list[dict]:
+    """[{src, dst (relative to the album folder), tags}] in play order."""
+    out = []
+    ndiscs = len(album.discs)
+    for di, (disc, files) in enumerate(album.discs, 1):
+        tagged = [(f, tags_of(f)) for f in files]
+
+        def order(ft):
+            f, t = ft
+            n = str(t.get("tracknumber", "")).split("/")[0]
+            return (int(n) if n.isdigit() else (track_no(f.name) or 999), f.name)
+        tagged.sort(key=order)
+        total = len(tagged)
+        for i, (f, t) in enumerate(tagged, 1):
+            title = t.get("title") or clean_title(f.name, artist)
+            name = f"{i:02d} - {safe(title)}{f.suffix.lower()}"
+            dst = f"{disc}/{name}" if disc and ndiscs > 1 else name
+            tags = {"album": album.name, "albumartist": artist, "title": title,
+                    "tracknumber": f"{i}/{total}"}
+            if not t.get("artist"):
+                tags["artist"] = artist
+            if album.date:
+                tags["date"] = album.date
+            if ndiscs > 1:
+                tags["discnumber"] = f"{di}/{ndiscs}"
+            out.append({"src": f, "dst": dst, "tags": tags})
+    return out
+
+
+def describe(i: int, album: Album, tracks: list, artist: str) -> str:
+    kind = "live" if album.live else "album"
+    head = f"[{i}] {album.src.name}\n    → Records/{artist}/{album.name}/   ({kind}, date {album.date or '—'}, {len(tracks)} tracks)"
+    sample = tracks[:3] + ([{"dst": "…"}] if len(tracks) > 4 else []) + (tracks[-1:] if len(tracks) > 3 else [])
+    return head + "\n" + "\n".join(f"       {t['dst']}" for t in sample)
+
+
+# ── doing it ────────────────────────────────────────────────────────────────────
+def place(album: Album, tracks: list, artist: str, move: bool, write=write_tags) -> Path:
+    dest = RECORDS / safe(artist) / album.name
+    if dest.exists():
+        raise FileExistsError(f"{dest} already exists — not merging into it")
+    tmp = dest.with_name("." + dest.name + ".importing")
+    if tmp.exists():
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True)
+    try:
+        for t in tracks:
+            out = tmp / t["dst"]
+            out.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(t["src"], out)
+            if out.stat().st_size != t["src"].stat().st_size:
+                raise OSError(f"copy of {t['src'].name} is the wrong size")
+            write(out, t["tags"])
+        for a in album.art:
+            shutil.copyfile(a, tmp / a.name)
+        for p in [tmp, *tmp.rglob("*")]:
+            p.chmod(0o775 if p.is_dir() else 0o664)
+        tmp.rename(dest)
+        dest.parent.chmod(dest.parent.stat().st_mode | 0o755)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    if move:
+        for t in tracks:
+            t["src"].unlink()
+        for a in album.art:
+            a.unlink(missing_ok=True)
+        for d in sorted({t["src"].parent for t in tracks}, key=lambda p: len(p.parts), reverse=True):
+            try:
+                d.rmdir()                # only if now empty
+            except OSError:
+                pass
+    return dest
+
+
+def _plex():
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("plex_scan", str(PLEX_SCAN))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("plex_scan", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def plex_finish(dests: list[tuple[Path, Album, str]], say=print) -> bool:
+    """Scan each folder, then mark live albums Live and lock their titles."""
+    try:
+        ok = subprocess.run([str(PLEX_SCAN), str(dests[0][0].parent), "--wait"], check=False).returncode == 0
+    except OSError as e:
+        say(f"⚠️  plex-scan didn't run: {e}")
+        return False
+    if not ok:
+        say("⚠️  Plex rescan failed; run: plex-scan music")
+        return False
+    live = [(d, a, ar) for d, a, ar in dests if a.live]
+    if not live:
+        return True
+    try:
+        px = _plex()
+    except Exception as e:
+        say(f"⚠️  couldn't load plex-scan for the Live tags: {e}")
+        return False
+    good = True
+    for d, a, artist in live:
+        try:
+            found = px.call(f"/library/sections/{MUSIC_SECTION}/all", {"type": 9, "title": a.name}).get("Metadata", [])
+            hits = [m for m in found if norm(m.get("parentTitle", "")) == norm(artist)]
+            if not hits:
+                say(f"⚠️  Plex hasn't listed “{a.name}” yet: mark it Live by hand later")
+                good = False
+                continue
+            k = hits[0]["ratingKey"]
+            _put(px, k, a.name)
+            say(f"   Plex: “{a.name}” marked Live, title locked")
+        except Exception as e:
+            say(f"⚠️  Plex Live tag for “{a.name}” failed: {e}")
+            good = False
+    return good
+
+
+def _put(px, k, title):
+    """Format Album / subformat Live (that's what puts it under Live in Plex), then lock the
+    title (the sections endpoint 400s on titles, so that one goes to the item)."""
+    import urllib.parse
+    import urllib.request
+    tok = px.token()
+    base = px.BASE
+    for path, params in ((f"/library/sections/{MUSIC_SECTION}/all",
+                          {"type": 9, "id": k, "format[0].tag.tag": "Album", "subformat[0].tag.tag": "Live",
+                           "format.locked": 1, "subformat.locked": 1}),
+                         (f"/library/metadata/{k}", {"title.value": title, "title.locked": 1})):
+        req = urllib.request.Request(base + path + "?" + urllib.parse.urlencode(params), method="PUT",
+                                     headers={"X-Plex-Token": tok})
+        urllib.request.urlopen(req, timeout=20).read()
+
+
+def in_lidarr(artist: str, album: str) -> list[str]:
+    """Album folders under Audio/<artist> whose name starts with this album's (normalized)."""
+    n = norm(re.sub(r"\s*[\(\[].*$", "", album))
+    if len(n) < 4:
+        return []
+    try:
+        dirs = [p.name for p in (AUDIO / safe(artist)).iterdir() if p.is_dir()]
+    except OSError:
+        return []
+    return [d for d in sorted(dirs) if norm(re.sub(r"\s*[\(\[].*$", "", d)).startswith(n)]
+
+
+# ── interactive ─────────────────────────────────────────────────────────────────
+def edit_album(a: Album, ask) -> None:
+    a.name = safe(ask(f"  Album name [{a.name}]: ").strip() or a.name)
+    d = ask(f"  Date (YYYY or YYYY-MM-DD, '-' for none) [{a.date or ''}]: ").strip()
+    if d == "-":
+        a.date = None
+    elif d:
+        a.date = parse_date(d)[0] or a.date
+    lv = ask(f"  Live? [{'Y/n' if a.live else 'y/N'}]: ").strip().lower()
+    if lv:
+        a.live = lv.startswith("y")
+
+
+def parse_args(argv):
+    o = {"src": None, "artist": None, "album": None, "date": None, "live": None,
+         "move": False, "yes": False, "dry": False}
+    it = iter(argv)
+    for a in it:
+        if a in ("--artist", "--album", "--date"):
+            o[a[2:]] = next(it, None)
+        elif a == "--live":
+            o["live"] = True
+        elif a == "--studio":
+            o["live"] = False
+        elif a == "--move":
+            o["move"] = True
+        elif a in ("-y", "--yes"):
+            o["yes"] = True
+        elif a in ("-n", "--dry-run"):
+            o["dry"] = True
+        elif o["src"] is None:
+            o["src"] = a
+        else:
+            raise ValueError(f"unexpected argument: {a}")
+    return o
+
+
+def main(argv, ask=input, say=print, tags_of=read_tags, write=write_tags, plex=plex_finish):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0 if argv else 1
+    try:
+        o = parse_args(argv)
+    except ValueError as e:
+        say(str(e))
+        return 1
+    root = Path(o["src"] or "").expanduser()
+    if not root.is_dir():
+        say(f"{root} isn't a folder")
+        return 1
+    albums = find_albums(root)
+    if not albums:
+        say(f"No audio files in {root}")
+        return 1
+    known = known_artists()
+    artist = o["artist"] or guess_artist(albums, root, tags_of)
+    if not artist and not o["yes"]:
+        artist = ask("Artist? ").strip()
+    if not artist:
+        say("No artist: give --artist")
+        return 1
+    artist = match_artist(artist, known)
+
+    def guess_all():
+        for a in albums:
+            tag_album = o["album"] or majority([tags_of(f).get("album") for _, fs in a.discs for f in fs[:3]])
+            a.name, a.date, a.live = guess_album(a.src.name if len(albums) > 1 or not o["album"] else o["album"],
+                                                 artist, o["album"] or (None if len(albums) > 1 else tag_album),
+                                                 o["live"])
+            if o["album"] and len(albums) == 1:
+                a.name = safe(o["album"])
+            if not a.date:
+                a.date = parse_date(majority([str(tags_of(f).get("date", "")) for _, fs in a.discs
+                                              for f in fs[:3]]) or "")[0]
+            if o["date"]:
+                a.date = parse_date(o["date"])[0] or a.date
+    guess_all()
+
+    while True:
+        plans = [plan_tracks(a, artist, tags_of) for a in albums]
+        where = "existing artist" if artist in known else "NEW artist folder"
+        say(f"\nArtist: {artist}  ({where})\n")
+        for i, (a, t) in enumerate(zip(albums, plans), 1):
+            say(describe(i, a, t, artist))
+            if (RECORDS / safe(artist) / a.name).exists():
+                say("    ⚠️  already in Records: this one will be skipped")
+            for have in in_lidarr(artist, a.name):
+                say(f"    ⚠️  Lidarr's library may already have it: Audio/{artist}/{have}")
+        verb = "move" if o["move"] else "copy"
+        if o["dry"]:
+            return 0
+        if o["yes"]:
+            break
+        try:
+            ans = ask(f"\n{verb.capitalize()} {sum(len(p) for p in plans)} tracks into Records? "
+                      "[y / e = edit artist / e N = edit album N / n] ").strip().lower()
+        except EOFError:
+            ans = "n"
+        if ans in ("y", "yes"):
+            break
+        if ans == "e":
+            artist = match_artist(ask(f"  Artist [{artist}]: ").strip() or artist, known)
+            continue
+        m = re.fullmatch(r"e\s*(\d+)", ans)
+        if m and 1 <= int(m.group(1)) <= len(albums):
+            edit_album(albums[int(m.group(1)) - 1], ask)
+            continue
+        say("Nothing imported.")
+        return 1
+
+    done, failed = [], 0
+    for a, t in zip(albums, plans):
+        try:
+            d = place(a, t, artist, o["move"], write=write)
+            done.append((d, a, artist))
+            say(f"✅ {d}")
+        except FileExistsError as e:
+            say(f"⏭️  {e}")
+        except Exception as e:
+            failed += 1
+            say(f"❌ {a.src.name}: {type(e).__name__}: {e}")
+    if done and not plex(done, say=say):
+        failed += 1
+    if not done:
+        return 2 if failed else 1
+    return 2 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
